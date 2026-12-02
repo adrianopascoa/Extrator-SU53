@@ -16,6 +16,11 @@ import {
   ToastItem,
 } from './types/su53';
 import { loadCriticalItems, saveCriticalItems } from './utils/criticalRules';
+import {
+  loadSavedSessionsAsync,
+  MAX_SAVED_SESSIONS,
+  saveSavedSessionsAsync,
+} from './utils/sessionStorage';
 
 const CriticalRulesModal = lazy(() =>
   import('./components/CriticalRulesModal').then((m) => ({
@@ -58,9 +63,7 @@ const VALID_PDF_EXTS = ['.pdf'];
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
 const MAX_BATCH_FILES = 100;
 const MAX_TOTAL_QUEUE_BYTES = 150 * 1024 * 1024;
-const HISTORY_STORAGE_KEY = 'sap_su53_local_sessions_v1';
 const THEME_STORAGE_KEY = 'sap_su53_theme_v1';
-const MAX_SAVED_SESSIONS = 8;
 const MAX_UNDO_STEPS = 25;
 
 interface ResultHistoryState {
@@ -129,102 +132,7 @@ function inferImageMimeType(file: File): string {
   return 'image/jpeg';
 }
 
-function isValidExtractedField(entry: unknown): entry is ExtractedField {
-  if (!entry || typeof entry !== 'object') return false;
-  const field = entry as Partial<ExtractedField>;
-  if (
-    typeof field.name !== 'string' ||
-    !Array.isArray(field.values) ||
-    !field.values.every((v) => typeof v === 'string')
-  ) {
-    return false;
-  }
-  if (field.valuesByUser !== undefined) {
-    if (!field.valuesByUser || typeof field.valuesByUser !== 'object') {
-      return false;
-    }
-  }
-  return true;
-}
 
-function isValidExtractedObject(entry: unknown): entry is ExtractedObject {
-  if (!entry || typeof entry !== 'object') return false;
-  const obj = entry as Partial<ExtractedObject>;
-  return (
-    typeof obj.name === 'string' &&
-    Array.isArray(obj.fields) &&
-    obj.fields.every(isValidExtractedField) &&
-    Array.isArray(obj.users) &&
-    obj.users.every((u) => typeof u === 'string')
-  );
-}
-
-function isValidSavedSession(entry: unknown): entry is SavedExtractionSession {
-  if (!entry || typeof entry !== 'object') return false;
-  const candidate = entry as Partial<SavedExtractionSession>;
-  if (
-    typeof candidate.id !== 'string' ||
-    typeof candidate.createdAt !== 'string' ||
-    !Array.isArray(candidate.fileNames) ||
-    !candidate.fileNames.every((f) => typeof f === 'string') ||
-    !candidate.result ||
-    typeof candidate.result !== 'object'
-  ) {
-    return false;
-  }
-  const res = candidate.result as Partial<BatchExtractionResult>;
-  if (
-    !Array.isArray(res.objects) ||
-    !res.objects.every(isValidExtractedObject) ||
-    !Array.isArray(res.detectedCriticals) ||
-    !res.detectedCriticals.every((c) => typeof c === 'string') ||
-    !res.metadata ||
-    typeof res.metadata !== 'object'
-  ) {
-    return false;
-  }
-  const meta = res.metadata;
-  return (
-    typeof meta.user === 'string' &&
-    Array.isArray(meta.users) &&
-    meta.users.every((u) => typeof u === 'string') &&
-    typeof meta.sys === 'string' &&
-    typeof meta.rowLabel === 'string'
-  );
-}
-
-function sanitizeSavedSession(session: SavedExtractionSession): SavedExtractionSession {
-  return {
-    ...session,
-    result: {
-      ...session.result,
-      objects: session.result.objects.map((obj) => ({
-        ...obj,
-        fields: obj.fields.map((f) => ({
-          ...f,
-          valuesByUser: f.valuesByUser
-            ? createSafeUserValuesMap(f.valuesByUser)
-            : undefined,
-        })),
-      })),
-    },
-  };
-}
-
-function loadSavedSessions(): SavedExtractionSession[] {
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(isValidSavedSession)
-      .slice(0, MAX_SAVED_SESSIONS)
-      .map(sanitizeSavedSession);
-  } catch {
-    return [];
-  }
-}
 
 function decodeHtmlArrayBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -285,14 +193,33 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isCriticalRulesOpen, setIsCriticalRulesOpen] = useState(false);
   const [criticalItems, setCriticalItems] = useState<string[]>(() => loadCriticalItems());
-  const [sessions, setSessions] = useState<SavedExtractionSession[]>(() => loadSavedSessions());
+  const [sessions, setSessions] = useState<SavedExtractionSession[]>([]);
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
   const resultsAnchorRef = useRef<HTMLDivElement>(null);
   const extractionAbortRef = useRef<AbortController | null>(null);
+  const loadedFilesRef = useRef<LoadedFile[]>([]);
+  loadedFilesRef.current = loadedFiles;
+
+  useEffect(() => {
+    let active = true;
+    void loadSavedSessionsAsync().then((loaded) => {
+      if (active && loaded.length > 0) {
+        setSessions((prev) => (prev.length > 0 ? prev : loaded));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
       extractionAbortRef.current?.abort();
+      for (const f of loadedFilesRef.current) {
+        if (f.previewUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(f.previewUrl);
+        }
+      }
     };
   }, []);
 
@@ -315,12 +242,9 @@ export default function App() {
   }, []);
 
   const persistSessions = useCallback((next: SavedExtractionSession[]) => {
-    setSessions(next);
-    try {
-      window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignora erro caso localStorage esteja bloqueado/cheio
-    }
+    const capped = next.slice(0, MAX_SAVED_SESSIONS);
+    setSessions(capped);
+    void saveSavedSessionsAsync(capped);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
@@ -339,6 +263,12 @@ export default function App() {
   );
 
   const upsertQueueFile = useCallback((entry: LoadedFile) => {
+    const existing = loadedFilesRef.current.find(
+      (f) => f.name === entry.name && f.size === entry.size && f.kind === entry.kind
+    );
+    if (existing?.previewUrl?.startsWith('blob:') && existing.previewUrl !== entry.previewUrl) {
+      URL.revokeObjectURL(existing.previewUrl);
+    }
     setLoadedFiles((prev) => {
       const existsIdx = prev.findIndex(
         (f) => f.name === entry.name && f.size === entry.size && f.kind === entry.kind
@@ -385,9 +315,9 @@ export default function App() {
         runningCount++;
         runningBytes += file.size;
         validCount++;
-        const reader = new FileReader();
 
         if (kind === 'html') {
+          const reader = new FileReader();
           reader.onload = (e) => {
             const buffer =
               e.target?.result instanceof ArrayBuffer ? e.target.result : null;
@@ -407,6 +337,7 @@ export default function App() {
         } else if (kind === 'pdf') {
           void import('./utils/su53PdfExtractor');
           void import('./utils/su53ImageOcr').then((m) => m.warmUpOcrWorker());
+          const reader = new FileReader();
           reader.onload = (e) => {
             const pdfData =
               e.target?.result instanceof ArrayBuffer ? e.target.result : undefined;
@@ -428,25 +359,16 @@ export default function App() {
           reader.readAsArrayBuffer(file);
         } else {
           void import('./utils/su53ImageOcr').then((m) => m.warmUpOcrWorker());
-          reader.onload = (e) => {
-            const dataUrl =
-              typeof e.target?.result === 'string' ? e.target.result : '';
-            const originalMime = inferImageMimeType(file);
-            const rawBase64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
-            upsertQueueFile({
-              id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-              name: file.name,
-              size: file.size,
-              kind: 'image',
-              mimeType: originalMime,
-              base64: rawBase64,
-              previewUrl: dataUrl,
-            });
-          };
-          reader.onerror = () => {
-            showToast(`Erro ao ler a imagem "${file.name}".`, 'error');
-          };
-          reader.readAsDataURL(file);
+          const objectUrl = URL.createObjectURL(file);
+          upsertQueueFile({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+            name: file.name,
+            size: file.size,
+            kind: 'image',
+            mimeType: inferImageMimeType(file),
+            previewUrl: objectUrl,
+            sourceFile: file,
+          });
         }
       });
 
@@ -523,11 +445,20 @@ export default function App() {
   }, [handleAddFiles]);
 
   const handleRemoveFile = useCallback((id: string) => {
+    const target = loadedFilesRef.current.find((f) => f.id === id);
+    if (target?.previewUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
     setLoadedFiles((prev) => prev.filter((f) => f.id !== id));
   }, []);
 
   const handleClearAll = useCallback(() => {
     extractionAbortRef.current?.abort();
+    for (const f of loadedFilesRef.current) {
+      if (f.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(f.previewUrl);
+      }
+    }
     setLoadedFiles([]);
     setResultState({ current: null, past: [] });
     setSelectedUser('ALL');
@@ -1430,13 +1361,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Rodapé */}
-      <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 py-5 mt-auto transition-colors duration-200">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <span>Ferramenta para Analistas SAP Basis &amp; Segurança</span>
-          <span>Processamento 100% local no navegador (HTML, PDF e OCR offline sem uso de API externa)</span>
-        </div>
-      </footer>
+
 
       <Suspense fallback={null}>
         {isGuideOpen && (

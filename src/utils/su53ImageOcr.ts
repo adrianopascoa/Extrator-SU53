@@ -1,5 +1,14 @@
-import { createScheduler, createWorker, OEM, PSM, type Scheduler, type Worker } from 'tesseract.js';
+import { createScheduler, createWorker, OEM, PSM, type Scheduler, type Worker as TesseractWorker } from 'tesseract.js';
 import { LoadedFile } from '../types/su53';
+import type {
+  PreprocessWorkerRequest,
+  PreprocessWorkerResponse,
+} from '../workers/ocrPreprocess.worker';
+import {
+  computeTargetOcrScale,
+  PreparedOcrImage,
+  preprocessRgbaToGray,
+} from './ocrImagePreprocessor';
 import {
   extractUserCandidateFromText,
   INVALID_USER_TOKENS,
@@ -10,6 +19,7 @@ import {
   stripDiacritics,
 } from './su53TextEngine';
 
+export { computeTargetOcrScale };
 export type {
   OcrExtractedEntry,
   OcrLine,
@@ -33,19 +43,6 @@ interface OcrStrip {
   blob: Blob;
   xOffset: number;
   yOffset: number;
-}
-
-interface PreparedOcrImage {
-  gray: Uint8Array;
-  w: number;
-  h: number;
-  effectiveScale: number;
-  rowInkCount: Uint32Array;
-  rowMinX: Int32Array;
-  rowMaxX: Int32Array;
-  minY: number;
-  maxY: number;
-  isInvertedRow: Uint8Array;
 }
 
 function getLocalOriginPrefix(): string {
@@ -98,11 +95,127 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 }
 
-let primaryWorkerPromise: Promise<Worker> | null = null;
+let primaryWorkerPromise: Promise<TesseractWorker> | null = null;
 let schedulerPromise: Promise<Scheduler> | null = null;
 let schedulerReady = false;
 
-async function spawnConfiguredWorker(): Promise<Worker> {
+let preprocessWorker: globalThis.Worker | null = null;
+let preprocessWorkerDisabled = false;
+let preprocessReqSeq = 0;
+const pendingPreprocessJobs = new Map<
+  number,
+  { resolve: (prep: PreparedOcrImage) => void; reject: (err: Error) => void }
+>();
+
+function getPreprocessWorker(): globalThis.Worker | null {
+  if (preprocessWorkerDisabled || typeof globalThis.Worker === 'undefined') {
+    return null;
+  }
+  if (!preprocessWorker) {
+    try {
+      const worker = new globalThis.Worker(
+        new URL('../workers/ocrPreprocess.worker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      worker.onmessage = (ev: MessageEvent<PreprocessWorkerResponse>) => {
+        const msg = ev.data;
+        const pending = pendingPreprocessJobs.get(msg.id);
+        if (!pending) return;
+        pendingPreprocessJobs.delete(msg.id);
+        if (!msg.ok) {
+          pending.reject(new Error(msg.error));
+          return;
+        }
+        pending.resolve({
+          gray: new Uint8Array(msg.grayBuffer),
+          w: msg.w,
+          h: msg.h,
+          effectiveScale: msg.effectiveScale,
+          rowInkCount: new Uint32Array(msg.rowInkCountBuffer),
+          rowMinX: new Int32Array(msg.rowMinXBuffer),
+          rowMaxX: new Int32Array(msg.rowMaxXBuffer),
+          minY: msg.minY,
+          maxY: msg.maxY,
+          isInvertedRow: new Uint8Array(msg.isInvertedRowBuffer),
+        });
+      };
+      worker.onerror = () => {
+        preprocessWorkerDisabled = true;
+        preprocessWorker = null;
+        for (const [id, pending] of pendingPreprocessJobs.entries()) {
+          pendingPreprocessJobs.delete(id);
+          pending.reject(new Error('PREPROCESS_WORKER_FAILED'));
+        }
+      };
+      preprocessWorker = worker;
+    } catch {
+      preprocessWorkerDisabled = true;
+      return null;
+    }
+  }
+  return preprocessWorker;
+}
+
+function dispatchToPreprocessWorker(
+  request: PreprocessWorkerRequest,
+  transfer: Transferable[],
+  signal?: AbortSignal
+): Promise<PreparedOcrImage> {
+  const worker = getPreprocessWorker();
+  if (!worker) {
+    return Promise.reject(new Error('PREPROCESS_WORKER_FAILED'));
+  }
+
+  const promise = new Promise<PreparedOcrImage>((resolve, reject) => {
+    pendingPreprocessJobs.set(request.id, { resolve, reject });
+    try {
+      worker.postMessage(request, transfer);
+    } catch (err) {
+      pendingPreprocessJobs.delete(request.id);
+      reject(err instanceof Error ? err : new Error('PREPROCESS_WORKER_FAILED'));
+    }
+  });
+
+  return raceWithAbort(promise, signal);
+}
+
+async function preprocessRgbaOffThread(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  effectiveScale: number,
+  signal?: AbortSignal
+): Promise<PreparedOcrImage> {
+  throwIfAborted(signal);
+  const worker = getPreprocessWorker();
+  if (!worker) {
+    return preprocessRgbaToGray(data, w, h, effectiveScale);
+  }
+
+  const isExactView =
+    data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+  const rgbaBuffer = (
+    isExactView
+      ? data.buffer
+      : data.slice().buffer
+  ) as ArrayBuffer;
+
+  const id = ++preprocessReqSeq;
+  return dispatchToPreprocessWorker(
+    {
+      id,
+      kind: 'rgba',
+      width: w,
+      height: h,
+      scale: effectiveScale,
+      rgbaBuffer,
+    },
+    [rgbaBuffer],
+    signal
+  );
+}
+
+async function spawnConfiguredWorker(): Promise<TesseractWorker> {
   const origin = getLocalOriginPrefix();
   const worker = await createWorker(
     'eng',
@@ -128,7 +241,7 @@ async function spawnConfiguredWorker(): Promise<Worker> {
   return worker;
 }
 
-function getPrimaryWorker(): Promise<Worker> {
+function getPrimaryWorker(): Promise<TesseractWorker> {
   if (!primaryWorkerPromise) {
     primaryWorkerPromise = spawnConfiguredWorker().catch((err) => {
       primaryWorkerPromise = null;
@@ -166,33 +279,14 @@ function getOcrScheduler(): Promise<Scheduler> {
 }
 
 /**
- * Pré-aquece o pool de workers OCR locais em segundo plano assim que uma imagem ou PDF entra na fila,
- * eliminando o tempo de inicialização quando o usuário clicar em Executar.
+ * Pré-aquece o pool de workers OCR e o worker de pré-processamento em segundo plano
+ * assim que uma imagem ou PDF entra na fila.
  */
 export function warmUpOcrWorker(): void {
+  void getPreprocessWorker();
   void getOcrScheduler().catch(() => {
     // Falhas transitórias serão tratadas no momento da extração
   });
-}
-
-export function computeTargetOcrScale(origW: number, origH: number): number {
-  const maxPixels = 5_500_000;
-  const maxDimW = 3400;
-  const maxDimH = 2600;
-
-  if (origW <= 0 || origH <= 0) return 1;
-
-  let scale = origW > 2300 ? 1.35 : origW > 1800 ? 1.5 : origW > 1300 ? 1.75 : 2.0;
-  if (origW * scale > maxDimW) scale = maxDimW / origW;
-  if (origH * scale > maxDimH) scale = Math.min(scale, maxDimH / origH);
-  if (origW * origH * scale * scale > maxPixels) {
-    scale = Math.sqrt(maxPixels / (origW * origH));
-  }
-
-  // Só garante scale >= 1 se a imagem original couber nos limites máximos; caso contrário, reduz para evitar exaustão de memória
-  const fitsWithinCaps =
-    origW <= maxDimW && origH <= maxDimH && origW * origH <= maxPixels;
-  return fitsWithinCaps ? Math.max(1, scale) : Math.max(0.05, scale);
 }
 
 function loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -217,268 +311,7 @@ function encodeGrayscalePgmBlob(gray: Uint8Array, width: number, height: number)
   return new Blob([pgm], { type: 'image/x-portable-graymap' });
 }
 
-/**
- * Pré-processamento em alta velocidade sobre buffer linear:
- * - Converte RGBA -> luminância com detecção automática de tema escuro SAP
- * - Detecta e inverte faixas contínuas de cabeçalho colorido/escuro com texto branco (ex.: SAP #6780B8)
- * - Aplica contraste adaptativo por linha preservando traços finos e sublinhados
- * - Remove linhas finas e bordas verticais longas de grade sem apagar caracteres adjacentes
- */
-function preprocessRgbaToGray(
-  data: Uint8ClampedArray,
-  w: number,
-  h: number,
-  effectiveScale: number
-): PreparedOcrImage {
-  const totalPixels = w * h;
-  const gray = new Uint8Array(totalPixels);
 
-  const sampleStep = Math.max(1, Math.floor(totalPixels / 4000));
-  const samples = new Uint8Array(Math.ceil(totalPixels / sampleStep));
-  let sampleIdx = 0;
-
-  for (let i = 0; i < totalPixels; i++) {
-    const idx = i * 4;
-    const lum = (77 * data[idx] + 150 * data[idx + 1] + 29 * data[idx + 2]) >> 8;
-    gray[i] = lum;
-    if (i % sampleStep === 0 && sampleIdx < samples.length) {
-      samples[sampleIdx++] = lum;
-    }
-  }
-
-  const sampleView = samples.subarray(0, sampleIdx);
-  sampleView.sort();
-  const medianLum = sampleView[sampleIdx >> 1] ?? 200;
-  if (medianLum < 110) {
-    for (let i = 0; i < totalPixels; i++) {
-      gray[i] = 255 - gray[i];
-    }
-  }
-
-  const rowStride = Math.max(1, Math.floor(w / 120));
-  const rowVals = new Uint8Array(Math.ceil(w / rowStride));
-  const rowMed = new Uint8Array(h);
-  const rowP97 = new Uint8Array(h);
-
-  for (let y = 0; y < h; y++) {
-    let n = 0;
-    const off = y * w;
-    for (let x = 0; x < w; x += rowStride) {
-      rowVals[n++] = gray[off + x];
-    }
-    const sub = rowVals.subarray(0, n);
-    sub.sort();
-    rowMed[y] = sub[n >> 1] ?? 255;
-    rowP97[y] = sub[Math.floor(n * 0.97)] ?? 255;
-  }
-
-  // Identifica faixas horizontais inteiras de cabeçalhos coloridos (evita bordas escuras nas extremidades)
-  const minBandH = Math.max(8, Math.round(8 * effectiveScale));
-  const isInvertedRow = new Uint8Array(h);
-  let bandHeaderStart = -1;
-  for (let y = 0; y <= h; y++) {
-    const inBand = y < h && rowMed[y] < 185;
-    if (inBand && bandHeaderStart === -1) {
-      bandHeaderStart = y;
-    } else if (!inBand && bandHeaderStart !== -1) {
-      if (y - bandHeaderStart >= minBandH) {
-        let sumMed = 0;
-        let maxP97 = 0;
-        for (let ry = bandHeaderStart; ry < y; ry++) {
-          sumMed += rowMed[ry];
-          if (rowP97[ry] > maxP97) maxP97 = rowP97[ry];
-        }
-        const avgMed = sumMed / (y - bandHeaderStart);
-        if (maxP97 > avgMed + 30) {
-          isInvertedRow.fill(1, bandHeaderStart, y);
-        }
-      }
-      bandHeaderStart = -1;
-    }
-  }
-
-  for (let y = 0; y < h; y++) {
-    const off = y * w;
-    if (isInvertedRow[y]) {
-      const darkCut = Math.min(185, rowMed[y] + 18);
-      const textCut = Math.min(235, Math.max(darkCut + 20, rowMed[y] + 55));
-      const span = Math.max(1, textCut - darkCut);
-      for (let x = 0; x < w; x++) {
-        const p = gray[off + x];
-        if (p >= textCut) {
-          gray[off + x] = 0;
-        } else if (p <= darkCut) {
-          gray[off + x] = 255;
-        } else {
-          gray[off + x] = (((textCut - p) * 255) / span) | 0;
-        }
-      }
-      continue;
-    }
-
-    const whiteCut = Math.min(212, Math.max(175, rowMed[y] - 18));
-    const blackCut = 48;
-    const span = Math.max(1, whiteCut - blackCut);
-    for (let x = 0; x < w; x++) {
-      const v = gray[off + x];
-      if (v >= whiteCut) {
-        gray[off + x] = 255;
-      } else if (v <= blackCut) {
-        gray[off + x] = 0;
-      } else {
-        gray[off + x] = (((v - blackCut) * 255) / span) | 0;
-      }
-    }
-  }
-
-  // Remoção de linhas horizontais e bordas verticais de grade
-  const minHorizRun = Math.max(30, Math.round(28 * effectiveScale));
-  const minVertRun = Math.max(20, Math.round(14 * effectiveScale));
-  const maxLineThickness = Math.max(3, Math.ceil(3 * effectiveScale));
-  const tallGridThresh = Math.max(minVertRun * 2, Math.round(h * 0.16));
-  const toErase = new Uint8Array(totalPixels);
-
-  const rowHasLongRun = new Uint8Array(h);
-  for (let y = 0; y < h; y++) {
-    let run = 0;
-    const off = y * w;
-    for (let x = 0; x < w; x++) {
-      if (gray[off + x] < 205) {
-        run++;
-        if (run >= minHorizRun) {
-          rowHasLongRun[y] = 1;
-          break;
-        }
-      } else {
-        run = 0;
-      }
-    }
-  }
-
-  let bandStartY = -1;
-  for (let y = 0; y <= h; y++) {
-    const hasSeg = y < h && rowHasLongRun[y] === 1;
-    if (hasSeg && bandStartY === -1) {
-      bandStartY = y;
-    } else if (!hasSeg && bandStartY !== -1) {
-      if (y - bandStartY <= maxLineThickness) {
-        for (let ry = bandStartY; ry < y; ry++) {
-          let run = 0;
-          const off = ry * w;
-          for (let x = 0; x <= w; x++) {
-            if (x < w && gray[off + x] < 205) {
-              run++;
-            } else {
-              if (run >= minHorizRun) {
-                toErase.fill(1, off + x - run, off + x);
-              }
-              run = 0;
-            }
-          }
-        }
-      }
-      bandStartY = -1;
-    }
-  }
-
-  const colMaxRun = new Uint32Array(w);
-  for (let x = 0; x < w; x++) {
-    let run = 0;
-    let best = 0;
-    for (let y = 0; y < h; y++) {
-      if (gray[y * w + x] < 220) {
-        run++;
-        if (run > best) best = run;
-      } else {
-        run = 0;
-      }
-    }
-    colMaxRun[x] = best;
-  }
-
-  let bandStartX = -1;
-  for (let x = 0; x <= w; x++) {
-    const hasSeg = x < w && colMaxRun[x] >= minVertRun;
-    if (hasSeg && bandStartX === -1) {
-      bandStartX = x;
-    } else if (!hasSeg && bandStartX !== -1) {
-      let bandMaxRun = 0;
-      for (let cx = bandStartX; cx < x; cx++) {
-        if (colMaxRun[cx] > bandMaxRun) bandMaxRun = colMaxRun[cx];
-      }
-      if (x - bandStartX <= maxLineThickness || bandMaxRun >= tallGridThresh) {
-        for (let cx = bandStartX; cx < x; cx++) {
-          let run = 0;
-          for (let y = 0; y <= h; y++) {
-            if (y < h && gray[y * w + cx] < 220) {
-              run++;
-            } else {
-              if (run >= minVertRun) {
-                for (let k = y - run; k < y; k++) {
-                  toErase[k * w + cx] = 1;
-                }
-              }
-              run = 0;
-            }
-          }
-        }
-      }
-      bandStartX = -1;
-    }
-  }
-
-  for (let i = 0; i < totalPixels; i++) {
-    if (toErase[i]) {
-      gray[i] = 255;
-    }
-  }
-
-  const rowInkCount = new Uint32Array(h);
-  const rowMinX = new Int32Array(h).fill(w);
-  const rowMaxX = new Int32Array(h).fill(-1);
-  let minY = h;
-  let maxY = -1;
-
-  for (let y = 0; y < h; y++) {
-    const off = y * w;
-    let cnt = 0;
-    let rMin = w;
-    let rMax = -1;
-    for (let x = 0; x < w; x++) {
-      if (gray[off + x] < 210) {
-        cnt++;
-        if (x < rMin) rMin = x;
-        if (x > rMax) rMax = x;
-      }
-    }
-    rowInkCount[y] = cnt;
-    rowMinX[y] = rMin;
-    rowMaxX[y] = rMax;
-    if (cnt > 0) {
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-    }
-  }
-
-  const pad = 8;
-  if (maxY >= minY) {
-    minY = Math.max(0, minY - pad);
-    maxY = Math.min(h - 1, maxY + pad);
-  }
-
-  return {
-    gray,
-    w,
-    h,
-    effectiveScale,
-    rowInkCount,
-    rowMinX,
-    rowMaxX,
-    minY,
-    maxY,
-    isInvertedRow,
-  };
-}
 
 function findCleanHorizontalCuts(
   prep: PreparedOcrImage,
@@ -642,7 +475,10 @@ function detectTailCropLeftX(
   return 0;
 }
 
-function prepareImageElementToGray(img: HTMLImageElement): PreparedOcrImage {
+async function prepareImageElementToGray(
+  img: HTMLImageElement,
+  signal?: AbortSignal
+): Promise<PreparedOcrImage> {
   if (
     !Number.isFinite(img.width) ||
     !Number.isFinite(img.height) ||
@@ -676,7 +512,7 @@ function prepareImageElementToGray(img: HTMLImageElement): PreparedOcrImage {
   canvas.width = 0;
   canvas.height = 0;
 
-  return preprocessRgbaToGray(data, w, h, scale);
+  return preprocessRgbaOffThread(data, w, h, scale, signal);
 }
 
 /**
@@ -967,7 +803,39 @@ async function recognizePreparedImage(
   return parseSu53Lines(lines, fullText);
 }
 
-async function prepareImageFileGray(imageFile: LoadedFile): Promise<PreparedOcrImage> {
+async function prepareImageFileGray(
+  imageFile: LoadedFile,
+  signal?: AbortSignal
+): Promise<PreparedOcrImage> {
+  throwIfAborted(signal);
+
+  const canDecodeInWorker =
+    typeof OffscreenCanvas !== 'undefined' &&
+    typeof createImageBitmap === 'function' &&
+    getPreprocessWorker() !== null;
+
+  if (canDecodeInWorker && (imageFile.sourceFile || imageFile.previewUrl)) {
+    try {
+      const blob = imageFile.sourceFile
+        ? imageFile.sourceFile
+        : await raceWithAbort(fetch(imageFile.previewUrl!).then((r) => r.blob()), signal);
+      throwIfAborted(signal);
+      const id = ++preprocessReqSeq;
+      return await dispatchToPreprocessWorker({ id, kind: 'blob', blob }, [], signal);
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        (typeof DOMException !== 'undefined' &&
+          err instanceof DOMException &&
+          err.name === 'AbortError')
+      ) {
+        throw err;
+      }
+      // Fallback para decodificação via HTMLImageElement caso o formato não seja aceito por createImageBitmap
+    }
+  }
+
   const src =
     imageFile.previewUrl ||
     (imageFile.base64
@@ -978,8 +846,9 @@ async function prepareImageFileGray(imageFile: LoadedFile): Promise<PreparedOcrI
     throw new Error(`A imagem "${imageFile.name}" não possui conteúdo legível.`);
   }
 
-  const img = await loadImageElement(src);
-  return prepareImageElementToGray(img);
+  const img = await raceWithAbort(loadImageElement(src), signal);
+  throwIfAborted(signal);
+  return prepareImageElementToGray(img, signal);
 }
 
 /**
@@ -997,11 +866,12 @@ export async function extractSU53FromRgbaFrame(
       ? Math.min(5, Math.max(poolSize, Math.ceil(frame.height / 450)))
       : poolSize;
 
-  const prep = preprocessRgbaToGray(
+  const prep = await preprocessRgbaOffThread(
     frame.data,
     frame.width,
     frame.height,
-    frame.sourceScale ?? 1.5
+    frame.sourceScale ?? 1.5,
+    signal
   );
 
   return recognizePreparedImage(prep, desiredTailStrips, signal);
@@ -1014,7 +884,7 @@ export async function extractSU53DataFromSingleImage(
   throwIfAborted(signal);
   const poolSize = getOcrPoolSize();
   const warmupPromise = schedulerReady ? null : getPrimaryWorker().catch(() => null);
-  const prep = await raceWithAbort(prepareImageFileGray(imageFile), signal);
+  const prep = await prepareImageFileGray(imageFile, signal);
   if (warmupPromise) await raceWithAbort(warmupPromise, signal);
   return recognizePreparedImage(prep, poolSize, signal);
 }
@@ -1033,9 +903,8 @@ export async function extractSU53DataFromImages(
       : Math.max(2, Math.ceil(poolSize / imageFiles.length));
 
   const warmupPromise = schedulerReady ? null : getPrimaryWorker().catch(() => null);
-  const preparedImages = await raceWithAbort(
-    Promise.all(imageFiles.map((file) => prepareImageFileGray(file))),
-    signal
+  const preparedImages = await Promise.all(
+    imageFiles.map((file) => prepareImageFileGray(file, signal))
   );
   if (warmupPromise) await raceWithAbort(warmupPromise, signal);
 

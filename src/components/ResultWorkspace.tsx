@@ -1,4 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   Check,
@@ -21,6 +29,7 @@ import {
 } from 'lucide-react';
 import {
   BatchExtractionResult,
+  ExtractedField,
   ExtractedObject,
   OutputViewMode,
 } from '../types/su53';
@@ -66,6 +75,442 @@ interface ResultWorkspaceProps {
   onUndo: () => void;
 }
 
+interface ResultConsoleViewProps {
+  filteredObjects: ExtractedObject[];
+  effectiveSelectedUser: string;
+  availableUsersCount: number;
+  criticalSet: Set<string>;
+  onStartConsoleEdit: () => void;
+}
+
+const ResultConsoleView = memo(function ResultConsoleView({
+  filteredObjects,
+  effectiveSelectedUser,
+  availableUsersCount,
+  criticalSet,
+  onStartConsoleEdit,
+}: ResultConsoleViewProps) {
+  return (
+    <pre
+      onClick={() => {
+        const selected = window.getSelection()?.toString() ?? '';
+        if (!selected) {
+          onStartConsoleEdit();
+        }
+      }}
+      title="Clique para editar o texto no console"
+      className="w-full min-h-[24rem] max-h-[38rem] overflow-auto bg-transparent text-slate-100 font-mono text-xs sm:text-sm leading-relaxed whitespace-pre-wrap cursor-text"
+    >
+      {filteredObjects.map((obj, idx) => (
+        <span key={obj.name}>
+          {idx > 0 && '\n\n'}
+          {obj.isCriticalName ? (
+            <span className="inline-flex items-center gap-1.5 bg-red-500/25 text-red-300 border border-red-500/50 px-2 py-0.5 rounded font-bold">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400 inline shrink-0" />
+              {obj.name} [CRÍTICO]
+            </span>
+          ) : (
+            <span className="text-sky-300 font-bold">{obj.name}</span>
+          )}
+          {effectiveSelectedUser === 'ALL' &&
+            Array.isArray(obj.users) &&
+            obj.users.length > 0 &&
+            availableUsersCount > 1 && (
+              <span className="text-slate-400 text-xs">
+                {' '}
+                ({obj.users.join(', ')})
+              </span>
+            )}
+          {obj.fields.map((field) => (
+            <span key={field.name}>
+              {'\n  '}
+              <span className="text-slate-400">{field.name}:</span>{' '}
+              {field.values.length > 0 ? (
+                field.values.map((val, vIdx) => (
+                  <span key={`${val}-${vIdx}`}>
+                    {vIdx > 0 && <span className="text-slate-400">, </span>}
+                    {isCriticalToken(val, criticalSet) ? (
+                      <span className="bg-red-500/30 text-red-200 border border-red-400/60 px-1.5 py-0.5 rounded font-bold">
+                        {val} [CRÍTICO]
+                      </span>
+                    ) : (
+                      <span className="text-slate-100">{val}</span>
+                    )}
+                  </span>
+                ))
+              ) : (
+                <span className="text-slate-500 italic">(vazio)</span>
+              )}
+            </span>
+          ))}
+        </span>
+      ))}
+    </pre>
+  );
+});
+
+interface ResultTableRowProps {
+  objName: string;
+  objUsers: string[];
+  objIdx: number;
+  field: ExtractedField;
+  fieldIdx: number;
+  rowCritical: boolean;
+  activeEditKind: EditingCellState['kind'] | null;
+  editingDraft: string;
+  criticalSet: Set<string>;
+  editInputRef: React.RefObject<HTMLInputElement | null>;
+  onStartEdit: (cell: EditingCellState) => void;
+  onChangeDraft: (draft: string) => void;
+  onCommitEdit: () => void;
+  onCancelEdit: () => void;
+  onEditKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onDeleteField: (objectName: string, fieldName: string) => void;
+  onDeleteObject: (objectName: string) => void;
+}
+
+const ResultTableRow = memo(function ResultTableRow({
+  objName,
+  objUsers,
+  objIdx,
+  field,
+  fieldIdx,
+  rowCritical,
+  activeEditKind,
+  editingDraft,
+  criticalSet,
+  editInputRef,
+  onStartEdit,
+  onChangeDraft,
+  onCommitEdit,
+  onCancelEdit,
+  onEditKeyDown,
+  onDeleteField,
+  onDeleteObject,
+}: ResultTableRowProps) {
+  const isEditingObj = fieldIdx === 0 && activeEditKind === 'object';
+  const isEditingField = activeEditKind === 'field';
+  const isEditingValues = activeEditKind === 'values';
+  const isEditingUsers = fieldIdx === 0 && activeEditKind === 'users';
+
+  const objUsersList =
+    Array.isArray(objUsers) && objUsers.length > 0 ? objUsers : [UNIDENTIFIED_USER];
+
+  return (
+    <tr className="group hover:bg-slate-50/90 dark:hover:bg-slate-800/60 transition-colors">
+      <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-400 dark:text-slate-500">
+        {fieldIdx === 0 ? objIdx + 1 : ''}
+      </td>
+
+      {/* Célula Objeto (editável no primeiro campo do bloco) */}
+      <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+        {fieldIdx === 0 ? (
+          isEditingObj ? (
+            <div className="inline-flex items-center gap-1">
+              <input
+                ref={editInputRef}
+                type="text"
+                value={editingDraft}
+                onChange={(e) => onChangeDraft(e.target.value)}
+                onBlur={onCommitEdit}
+                onKeyDown={onEditKeyDown}
+                aria-label={`Editar nome do objeto ${objName}`}
+                className="w-56 sm:w-64 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
+              />
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onCommitEdit}
+                aria-label="Salvar nome do objeto"
+                className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
+              >
+                <Check className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onCancelEdit}
+                aria-label="Cancelar edição"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onStartEdit({
+                    kind: 'object',
+                    objectName: objName,
+                    draft: objName,
+                  })
+                }
+                title="Clique para editar o nome do objeto"
+                className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
+              >
+                <span>{objName}</span>
+                <Pencil
+                  className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
+                  aria-hidden="true"
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteObject(objName)}
+                title={`Remover objeto ${objName} por completo`}
+                aria-label={`Remover objeto ${objName} completo`}
+                className="p-1 rounded text-slate-300 dark:text-slate-600 opacity-70 group-hover:opacity-100 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors shrink-0"
+              >
+                <Trash2 className="w-3 h-3" aria-hidden="true" />
+              </button>
+            </div>
+          )
+        ) : (
+          ''
+        )}
+      </td>
+
+      {/* Célula Campo (editável) */}
+      <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+        {isEditingField ? (
+          <div className="inline-flex items-center gap-1">
+            <input
+              ref={editInputRef}
+              type="text"
+              value={editingDraft}
+              onChange={(e) => onChangeDraft(e.target.value)}
+              onBlur={onCommitEdit}
+              onKeyDown={onEditKeyDown}
+              aria-label={`Editar nome do campo ${field.name}`}
+              className="w-40 sm:w-48 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
+            />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onCommitEdit}
+              aria-label="Salvar nome do campo"
+              className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onCancelEdit}
+              aria-label="Cancelar edição"
+              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() =>
+              onStartEdit({
+                kind: 'field',
+                objectName: objName,
+                fieldName: field.name,
+                draft: field.name,
+              })
+            }
+            title="Clique para editar o nome do campo"
+            className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
+          >
+            <span>{field.name}</span>
+            <Pencil
+              className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
+              aria-hidden="true"
+            />
+          </button>
+        )}
+      </td>
+
+      {/* Célula Valores Consolidados (editável) */}
+      <td className="py-3 px-4 font-mono">
+        {isEditingValues ? (
+          <div className="flex items-center gap-1 min-w-[16rem] sm:min-w-[22rem]">
+            <input
+              ref={editInputRef}
+              type="text"
+              value={editingDraft}
+              onChange={(e) => onChangeDraft(e.target.value)}
+              onBlur={onCommitEdit}
+              onKeyDown={onEditKeyDown}
+              placeholder="Separe múltiplos valores por vírgula"
+              aria-label={`Editar valores do campo ${field.name}`}
+              className="flex-1 min-w-[14rem] px-2.5 py-1 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
+            />
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onCommitEdit}
+              aria-label="Salvar valores"
+              className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded shrink-0"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onCancelEdit}
+              aria-label="Cancelar edição"
+              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() =>
+              onStartEdit({
+                kind: 'values',
+                objectName: objName,
+                fieldName: field.name,
+                draft: field.values.join(', '),
+              })
+            }
+            title="Clique para editar ou corrigir valores (separe por vírgula)"
+            className="w-full text-left rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-between gap-2"
+          >
+            {field.values.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {field.values.map((val, vIdx) =>
+                  isCriticalToken(val, criticalSet) ? (
+                    <span
+                      key={`${val}-${vIdx}`}
+                      className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 font-bold"
+                    >
+                      {val}
+                    </span>
+                  ) : (
+                    <span key={`${val}-${vIdx}`} className="text-slate-800 dark:text-slate-200">
+                      {val}
+                      {vIdx < field.values.length - 1 ? ',' : ''}
+                    </span>
+                  )
+                )}
+              </div>
+            ) : (
+              <span className="text-slate-400 dark:text-slate-500 italic">(vazio)</span>
+            )}
+            <Pencil
+              className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
+              aria-hidden="true"
+            />
+          </button>
+        )}
+      </td>
+
+      {/* Célula Usuário(s) (editável no primeiro campo do bloco) */}
+      <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+        {fieldIdx === 0 ? (
+          isEditingUsers ? (
+            <div className="inline-flex items-center gap-1">
+              <input
+                ref={editInputRef}
+                type="text"
+                value={editingDraft}
+                onChange={(e) => onChangeDraft(e.target.value)}
+                onBlur={onCommitEdit}
+                onKeyDown={onEditKeyDown}
+                placeholder="Ex: JOAO.SILVA, MARIA.S"
+                aria-label={`Editar usuários do objeto ${objName}`}
+                className="w-48 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
+              />
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onCommitEdit}
+                aria-label="Salvar usuários"
+                className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
+              >
+                <Check className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={onCancelEdit}
+                aria-label="Cancelar edição"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                onStartEdit({
+                  kind: 'users',
+                  objectName: objName,
+                  draft:
+                    objUsersList[0] === UNIDENTIFIED_USER &&
+                    objUsersList.length === 1
+                      ? ''
+                      : objUsersList.join(', '),
+                })
+              }
+              title="Clique para editar ou atribuir usuário(s) (separe por vírgula)"
+              className="inline-flex items-center gap-1.5 text-left rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
+            >
+              <div className="flex flex-wrap gap-1">
+                {objUsersList.map((u) => (
+                  <span
+                    key={u}
+                    className={`px-1.5 py-0.5 rounded border text-[11px] ${
+                      u === UNIDENTIFIED_USER
+                        ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 italic'
+                        : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {u}
+                  </span>
+                ))}
+              </div>
+              <Pencil
+                className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
+                aria-hidden="true"
+              />
+            </button>
+          )
+        ) : (
+          ''
+        )}
+      </td>
+
+      <td className="py-3 px-4 text-right whitespace-nowrap">
+        {rowCritical ? (
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
+            <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Crítico</span>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <span>Padrão</span>
+          </span>
+        )}
+      </td>
+
+      <td className="py-3 px-4 text-right whitespace-nowrap">
+        <button
+          type="button"
+          onClick={() => onDeleteField(objName, field.name)}
+          title={`Remover linha ${objName} · ${field.name}`}
+          aria-label={`Remover linha ${objName} campo ${field.name}`}
+          className="p-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </td>
+    </tr>
+  );
+});
+
 export function ResultWorkspace({
   result,
   criticalItems,
@@ -97,6 +542,10 @@ export function ResultWorkspace({
   const [consoleDraft, setConsoleDraft] = useState('');
   const editInputRef = useRef<HTMLInputElement>(null);
   const consoleTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const editingCellRef = useRef<EditingCellState | null>(null);
+  editingCellRef.current = editingCell;
+
+  const deferredFilterQuery = useDeferredValue(filterQuery);
 
   const editingKey = editingCell
     ? `${editingCell.kind}:${editingCell.objectName}:${'fieldName' in editingCell ? editingCell.fieldName : ''}`
@@ -143,13 +592,160 @@ export function ResultWorkspace({
       ) {
         return;
       }
-      if (editingCell || isConsoleEditing) return;
+      if (editingCellRef.current || isConsoleEditing) return;
       e.preventDefault();
       onUndo();
     };
     window.addEventListener('keydown', handleUndoShortcut);
     return () => window.removeEventListener('keydown', handleUndoShortcut);
-  }, [editingCell, isConsoleEditing, onUndo, undoCount]);
+  }, [isConsoleEditing, onUndo, undoCount]);
+
+  const criticalSet = useMemo(() => buildCriticalSet(criticalItems), [criticalItems]);
+
+  const { availableUsers, userObjectCounts } = useMemo(() => {
+    if (!result) {
+      return {
+        availableUsers: [] as string[],
+        userObjectCounts: new Map<string, number>(),
+      };
+    }
+    const seen = new Set<string>();
+    const counts = new Map<string, number>();
+    if (Array.isArray(result.metadata.users)) {
+      for (const u of result.metadata.users) {
+        if (u) seen.add(u);
+      }
+    }
+    for (const obj of result.objects) {
+      if (!Array.isArray(obj.users)) continue;
+      for (const u of obj.users) {
+        if (!u) continue;
+        seen.add(u);
+        counts.set(u, (counts.get(u) ?? 0) + 1);
+      }
+    }
+    return {
+      availableUsers: Array.from(seen),
+      userObjectCounts: counts,
+    };
+  }, [result]);
+
+  const effectiveSelectedUser =
+    selectedUser !== 'ALL' && availableUsers.includes(selectedUser)
+      ? selectedUser
+      : 'ALL';
+
+  const userScopedObjects = useMemo(
+    () =>
+      result
+        ? projectObjectsForUser(result.objects, effectiveSelectedUser, criticalSet)
+        : [],
+    [result, effectiveSelectedUser, criticalSet]
+  );
+
+  const filteredObjects = useMemo(
+    () => filterExtractedObjects(userScopedObjects, deferredFilterQuery, onlyCritical),
+    [userScopedObjects, deferredFilterQuery, onlyCritical]
+  );
+
+  const plainOutput = useMemo(
+    () => formatPlainSU53Output(filteredObjects),
+    [filteredObjects]
+  );
+
+  const scopedCriticals = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          userScopedObjects.flatMap((obj) => {
+            const list: string[] = [];
+            if (isCriticalToken(obj.name, criticalSet)) list.push(obj.name.toUpperCase());
+            obj.fields.forEach((f) =>
+              f.values.forEach((v) => {
+                if (isCriticalToken(v, criticalSet)) list.push(v.trim().toUpperCase());
+              })
+            );
+            return list;
+          })
+        )
+      ),
+    [userScopedObjects, criticalSet]
+  );
+
+  const commitEdit = useCallback(() => {
+    const current = editingCellRef.current;
+    if (!current) return;
+    if (current.kind === 'object') {
+      const cleaned = current.draft.trim().toUpperCase();
+      if (cleaned && cleaned !== current.objectName) {
+        onUpdateObjectName(current.objectName, cleaned);
+      }
+    } else if (current.kind === 'field') {
+      const cleaned = current.draft.trim().toUpperCase();
+      if (cleaned && cleaned !== current.fieldName) {
+        onUpdateFieldName(current.objectName, current.fieldName, cleaned);
+      }
+    } else if (current.kind === 'values') {
+      const parsedVals = Array.from(
+        new Set(
+          current.draft
+            .split(',')
+            .map((v) => v.trim())
+            .filter(Boolean)
+        )
+      );
+      onUpdateFieldValues(current.objectName, current.fieldName, parsedVals);
+    } else if (current.kind === 'users') {
+      const parsedUsers = Array.from(
+        new Set(
+          current.draft
+            .split(',')
+            .map((u) => u.trim().toUpperCase())
+            .filter(Boolean)
+        )
+      );
+      onUpdateObjectUsers(
+        current.objectName,
+        parsedUsers.length > 0 ? parsedUsers : [UNIDENTIFIED_USER]
+      );
+    }
+    setEditingCell(null);
+  }, [
+    onUpdateFieldName,
+    onUpdateFieldValues,
+    onUpdateObjectName,
+    onUpdateObjectUsers,
+  ]);
+
+  const handleEditKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitEdit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setEditingCell(null);
+      }
+    },
+    [commitEdit]
+  );
+
+  const handleStartEdit = useCallback((next: EditingCellState) => {
+    setEditingCell(next);
+  }, []);
+
+  const handleChangeDraft = useCallback((draft: string) => {
+    setEditingCell((prev) => (prev ? { ...prev, draft } : prev));
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingCell(null);
+  }, []);
+
+  const handleStartConsoleEdit = useCallback(() => {
+    setConsoleDraft(plainOutput);
+    setIsConsoleEditing(true);
+  }, [plainOutput]);
 
   if (!result) {
     return (
@@ -243,46 +839,6 @@ export function ResultWorkspace({
     );
   }
 
-  const criticalSet = buildCriticalSet(criticalItems);
-  const availableUsers = Array.from(
-    new Set([
-      ...(Array.isArray(result.metadata.users) ? result.metadata.users : []),
-      ...result.objects.flatMap((o) => (Array.isArray(o.users) ? o.users : [])),
-    ])
-  ).filter(Boolean);
-
-  const effectiveSelectedUser =
-    selectedUser !== 'ALL' && availableUsers.includes(selectedUser)
-      ? selectedUser
-      : 'ALL';
-
-  const userScopedObjects = projectObjectsForUser(
-    result.objects,
-    effectiveSelectedUser,
-    criticalSet
-  );
-  const filteredObjects: ExtractedObject[] = filterExtractedObjects(
-    userScopedObjects,
-    filterQuery,
-    onlyCritical
-  );
-  const plainOutput = formatPlainSU53Output(filteredObjects);
-
-  const scopedCriticals = Array.from(
-    new Set(
-      userScopedObjects.flatMap((obj) => {
-        const list: string[] = [];
-        if (isCriticalToken(obj.name, criticalSet)) list.push(obj.name.toUpperCase());
-        obj.fields.forEach((f) =>
-          f.values.forEach((v) => {
-            if (isCriticalToken(v, criticalSet)) list.push(v.trim().toUpperCase());
-          })
-        );
-        return list;
-      })
-    )
-  );
-
   const handleChipClick = (objName: string) => {
     const normalized = filterQuery.trim().toUpperCase();
     if (onlyCritical) onToggleOnlyCritical();
@@ -293,55 +849,6 @@ export function ResultWorkspace({
     const normalized = filterQuery.trim().toUpperCase();
     if (onlyCritical) onToggleOnlyCritical();
     onFilterQueryChange(normalized === token ? '' : token);
-  };
-
-  const commitEdit = () => {
-    if (!editingCell) return;
-    if (editingCell.kind === 'object') {
-      const cleaned = editingCell.draft.trim().toUpperCase();
-      if (cleaned && cleaned !== editingCell.objectName) {
-        onUpdateObjectName(editingCell.objectName, cleaned);
-      }
-    } else if (editingCell.kind === 'field') {
-      const cleaned = editingCell.draft.trim().toUpperCase();
-      if (cleaned && cleaned !== editingCell.fieldName) {
-        onUpdateFieldName(editingCell.objectName, editingCell.fieldName, cleaned);
-      }
-    } else if (editingCell.kind === 'values') {
-      const parsedVals = Array.from(
-        new Set(
-          editingCell.draft
-            .split(',')
-            .map((v) => v.trim())
-            .filter(Boolean)
-        )
-      );
-      onUpdateFieldValues(editingCell.objectName, editingCell.fieldName, parsedVals);
-    } else if (editingCell.kind === 'users') {
-      const parsedUsers = Array.from(
-        new Set(
-          editingCell.draft
-            .split(',')
-            .map((u) => u.trim().toUpperCase())
-            .filter(Boolean)
-        )
-      );
-      onUpdateObjectUsers(
-        editingCell.objectName,
-        parsedUsers.length > 0 ? parsedUsers : [UNIDENTIFIED_USER]
-      );
-    }
-    setEditingCell(null);
-  };
-
-  const handleEditKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      commitEdit();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setEditingCell(null);
-    }
   };
 
   const identifiedUsersCount = availableUsers.filter(
@@ -567,9 +1074,7 @@ export function ResultWorkspace({
                         : `Usuário: ${availableUsers[0]}`}
                     </option>
                     {availableUsers.map((user) => {
-                      const count = result.objects.filter(
-                        (o) => Array.isArray(o.users) && o.users.includes(user)
-                      ).length;
+                      const count = userObjectCounts.get(user) ?? 0;
                       return (
                         <option key={user} value={user}>
                           {user} ({count} obj.)
@@ -608,9 +1113,7 @@ export function ResultWorkspace({
                 Todos ({result.objects.length})
               </button>
               {availableUsers.map((user) => {
-                const count = result.objects.filter(
-                  (o) => Array.isArray(o.users) && o.users.includes(user)
-                ).length;
+                const count = userObjectCounts.get(user) ?? 0;
                 const active = effectiveSelectedUser === user;
                 return (
                   <button
@@ -795,72 +1298,20 @@ export function ResultWorkspace({
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setConsoleDraft(plainOutput);
-                      setIsConsoleEditing(true);
-                    }}
+                    onClick={handleStartConsoleEdit}
                     className="min-h-[32px] px-3 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold rounded-md transition-colors inline-flex items-center gap-1.5"
                   >
                     <Pencil className="w-3 h-3 text-sky-400" aria-hidden="true" />
                     <span>Editar texto</span>
                   </button>
                 </div>
-                <pre
-                  onClick={() => {
-                    const selected = window.getSelection()?.toString() ?? '';
-                    if (!selected) {
-                      setConsoleDraft(plainOutput);
-                      setIsConsoleEditing(true);
-                    }
-                  }}
-                  title="Clique para editar o texto no console"
-                  className="w-full min-h-[24rem] max-h-[38rem] overflow-auto bg-transparent text-slate-100 font-mono text-xs sm:text-sm leading-relaxed whitespace-pre-wrap cursor-text"
-                >
-                  {filteredObjects.map((obj, idx) => (
-                    <span key={obj.name}>
-                      {idx > 0 && '\n\n'}
-                      {obj.isCriticalName ? (
-                        <span className="inline-flex items-center gap-1.5 bg-red-500/25 text-red-300 border border-red-500/50 px-2 py-0.5 rounded font-bold">
-                          <AlertTriangle className="w-3.5 h-3.5 text-red-400 inline shrink-0" />
-                          {obj.name} [CRÍTICO]
-                        </span>
-                      ) : (
-                        <span className="text-sky-300 font-bold">{obj.name}</span>
-                      )}
-                      {effectiveSelectedUser === 'ALL' &&
-                        Array.isArray(obj.users) &&
-                        obj.users.length > 0 &&
-                        availableUsers.length > 1 && (
-                          <span className="text-slate-400 text-xs">
-                            {' '}
-                            ({obj.users.join(', ')})
-                          </span>
-                        )}
-                      {obj.fields.map((field) => (
-                        <span key={field.name}>
-                          {'\n  '}
-                          <span className="text-slate-400">{field.name}:</span>{' '}
-                          {field.values.length > 0 ? (
-                            field.values.map((val, vIdx) => (
-                              <span key={`${val}-${vIdx}`}>
-                                {vIdx > 0 && <span className="text-slate-400">, </span>}
-                                {isCriticalToken(val, criticalSet) ? (
-                                  <span className="bg-red-500/30 text-red-200 border border-red-400/60 px-1.5 py-0.5 rounded font-bold">
-                                    {val} [CRÍTICO]
-                                  </span>
-                                ) : (
-                                  <span className="text-slate-100">{val}</span>
-                                )}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="text-slate-500 italic">(vazio)</span>
-                          )}
-                        </span>
-                      ))}
-                    </span>
-                  ))}
-                </pre>
+                <ResultConsoleView
+                  filteredObjects={filteredObjects}
+                  effectiveSelectedUser={effectiveSelectedUser}
+                  availableUsersCount={availableUsers.length}
+                  criticalSet={criticalSet}
+                  onStartConsoleEdit={handleStartConsoleEdit}
+                />
               </>
             )}
           </div>
@@ -900,362 +1351,54 @@ export function ResultWorkspace({
                         const rowCritical =
                           obj.isCriticalName ||
                           field.values.some((v) => isCriticalToken(v, criticalSet));
-                        const isEditingObj =
+                        const isRowEditingObj =
                           fieldIdx === 0 &&
                           editingCell?.kind === 'object' &&
                           editingCell.objectName === obj.name;
-                        const isEditingField =
+                        const isRowEditingField =
                           editingCell?.kind === 'field' &&
                           editingCell.objectName === obj.name &&
                           editingCell.fieldName === field.name;
-                        const isEditingValues =
+                        const isRowEditingValues =
                           editingCell?.kind === 'values' &&
                           editingCell.objectName === obj.name &&
                           editingCell.fieldName === field.name;
-                        const isEditingUsers =
+                        const isRowEditingUsers =
                           fieldIdx === 0 &&
                           editingCell?.kind === 'users' &&
                           editingCell.objectName === obj.name;
 
-                        const objUsersList = Array.isArray(obj.users) && obj.users.length > 0
-                          ? obj.users
-                          : [UNIDENTIFIED_USER];
+                        const activeEditKind: EditingCellState['kind'] | null = isRowEditingObj
+                          ? 'object'
+                          : isRowEditingField
+                          ? 'field'
+                          : isRowEditingValues
+                          ? 'values'
+                          : isRowEditingUsers
+                          ? 'users'
+                          : null;
 
                         return (
-                          <tr
+                          <ResultTableRow
                             key={`${obj.name}-${field.name}`}
-                            className="group hover:bg-slate-50/90 dark:hover:bg-slate-800/60 transition-colors"
-                          >
-                            <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-400 dark:text-slate-500">
-                              {fieldIdx === 0 ? objIdx + 1 : ''}
-                            </td>
-
-                            {/* Célula Objeto (editável no primeiro campo do bloco) */}
-                            <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                              {fieldIdx === 0 ? (
-                                isEditingObj ? (
-                                  <div className="inline-flex items-center gap-1">
-                                    <input
-                                      ref={editInputRef}
-                                      type="text"
-                                      value={editingCell.draft}
-                                      onChange={(e) =>
-                                        setEditingCell({
-                                          ...editingCell,
-                                          draft: e.target.value,
-                                        })
-                                      }
-                                      onBlur={commitEdit}
-                                      onKeyDown={handleEditKeyDown}
-                                      aria-label={`Editar nome do objeto ${obj.name}`}
-                                      className="w-56 sm:w-64 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
-                                    />
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={commitEdit}
-                                      aria-label="Salvar nome do objeto"
-                                      className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={() => setEditingCell(null)}
-                                      aria-label="Cancelar edição"
-                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                                    >
-                                      <X className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <div className="inline-flex items-center gap-1">
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setEditingCell({
-                                          kind: 'object',
-                                          objectName: obj.name,
-                                          draft: obj.name,
-                                        })
-                                      }
-                                      title="Clique para editar o nome do objeto"
-                                      className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
-                                    >
-                                      <span>{obj.name}</span>
-                                      <Pencil
-                                        className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
-                                        aria-hidden="true"
-                                      />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => onDeleteObject(obj.name)}
-                                      title={`Remover objeto ${obj.name} por completo`}
-                                      aria-label={`Remover objeto ${obj.name} completo`}
-                                      className="p-1 rounded text-slate-300 dark:text-slate-600 opacity-70 group-hover:opacity-100 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors shrink-0"
-                                    >
-                                      <Trash2 className="w-3 h-3" aria-hidden="true" />
-                                    </button>
-                                  </div>
-                                )
-                              ) : (
-                                ''
-                              )}
-                            </td>
-
-                            {/* Célula Campo (editável) */}
-                            <td className="py-3 px-4 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                              {isEditingField ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <input
-                                    ref={editInputRef}
-                                    type="text"
-                                    value={editingCell.draft}
-                                    onChange={(e) =>
-                                      setEditingCell({
-                                        ...editingCell,
-                                        draft: e.target.value,
-                                      })
-                                    }
-                                    onBlur={commitEdit}
-                                    onKeyDown={handleEditKeyDown}
-                                    aria-label={`Editar nome do campo ${field.name}`}
-                                    className="w-40 sm:w-48 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
-                                  />
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={commitEdit}
-                                    aria-label="Salvar nome do campo"
-                                    className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => setEditingCell(null)}
-                                    aria-label="Cancelar edição"
-                                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setEditingCell({
-                                      kind: 'field',
-                                      objectName: obj.name,
-                                      fieldName: field.name,
-                                      draft: field.name,
-                                    })
-                                  }
-                                  title="Clique para editar o nome do campo"
-                                  className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
-                                >
-                                  <span>{field.name}</span>
-                                  <Pencil
-                                    className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                </button>
-                              )}
-                            </td>
-
-                            {/* Célula Valores Consolidados (editável) */}
-                            <td className="py-3 px-4 font-mono">
-                              {isEditingValues ? (
-                                <div className="flex items-center gap-1 min-w-[16rem] sm:min-w-[22rem]">
-                                  <input
-                                    ref={editInputRef}
-                                    type="text"
-                                    value={editingCell.draft}
-                                    onChange={(e) =>
-                                      setEditingCell({
-                                        ...editingCell,
-                                        draft: e.target.value,
-                                      })
-                                    }
-                                    onBlur={commitEdit}
-                                    onKeyDown={handleEditKeyDown}
-                                    placeholder="Separe múltiplos valores por vírgula"
-                                    aria-label={`Editar valores do campo ${field.name}`}
-                                    className="flex-1 min-w-[14rem] px-2.5 py-1 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
-                                  />
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={commitEdit}
-                                    aria-label="Salvar valores"
-                                    className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded shrink-0"
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => setEditingCell(null)}
-                                    aria-label="Cancelar edição"
-                                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded shrink-0"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setEditingCell({
-                                      kind: 'values',
-                                      objectName: obj.name,
-                                      fieldName: field.name,
-                                      draft: field.values.join(', '),
-                                    })
-                                  }
-                                  title="Clique para editar ou corrigir valores (separe por vírgula)"
-                                  className="w-full text-left rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-between gap-2"
-                                >
-                                  {field.values.length > 0 ? (
-                                    <div className="flex flex-wrap gap-1.5">
-                                      {field.values.map((val, vIdx) =>
-                                        isCriticalToken(val, criticalSet) ? (
-                                          <span
-                                            key={`${val}-${vIdx}`}
-                                            className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 font-bold"
-                                          >
-                                            {val}
-                                          </span>
-                                        ) : (
-                                          <span key={`${val}-${vIdx}`} className="text-slate-800 dark:text-slate-200">
-                                            {val}
-                                            {vIdx < field.values.length - 1 ? ',' : ''}
-                                          </span>
-                                        )
-                                      )}
-                                    </div>
-                                  ) : (
-                                    <span className="text-slate-400 dark:text-slate-500 italic">(vazio)</span>
-                                  )}
-                                  <Pencil
-                                    className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                </button>
-                              )}
-                            </td>
-
-                            {/* Célula Usuário(s) (editável no primeiro campo do bloco) */}
-                            <td className="py-3 px-4 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                              {fieldIdx === 0 ? (
-                                isEditingUsers ? (
-                                  <div className="inline-flex items-center gap-1">
-                                    <input
-                                      ref={editInputRef}
-                                      type="text"
-                                      value={editingCell.draft}
-                                      onChange={(e) =>
-                                        setEditingCell({
-                                          ...editingCell,
-                                          draft: e.target.value,
-                                        })
-                                      }
-                                      onBlur={commitEdit}
-                                      onKeyDown={handleEditKeyDown}
-                                      placeholder="Ex: JOAO.SILVA, MARIA.S"
-                                      aria-label={`Editar usuários do objeto ${obj.name}`}
-                                      className="w-48 px-2.5 py-1 text-xs font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-sap-500 rounded focus:outline-none focus:ring-2 focus:ring-sap-500/20"
-                                    />
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={commitEdit}
-                                      aria-label="Salvar usuários"
-                                      className="p-1 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onMouseDown={(e) => e.preventDefault()}
-                                      onClick={() => setEditingCell(null)}
-                                      aria-label="Cancelar edição"
-                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
-                                    >
-                                      <X className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setEditingCell({
-                                        kind: 'users',
-                                        objectName: obj.name,
-                                        draft:
-                                          objUsersList[0] === UNIDENTIFIED_USER &&
-                                          objUsersList.length === 1
-                                            ? ''
-                                            : objUsersList.join(', '),
-                                      })
-                                    }
-                                    title="Clique para editar ou atribuir usuário(s) (separe por vírgula)"
-                                    className="inline-flex items-center gap-1.5 text-left rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
-                                  >
-                                    <div className="flex flex-wrap gap-1">
-                                      {objUsersList.map((u) => (
-                                        <span
-                                          key={u}
-                                          className={`px-1.5 py-0.5 rounded border text-[11px] ${
-                                            u === UNIDENTIFIED_USER
-                                              ? 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 italic'
-                                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                                          }`}
-                                        >
-                                          {u}
-                                        </span>
-                                      ))}
-                                    </div>
-                                    <Pencil
-                                      className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  </button>
-                                )
-                              ) : (
-                                ''
-                              )}
-                            </td>
-
-                            <td className="py-3 px-4 text-right whitespace-nowrap">
-                              {rowCritical ? (
-                                <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 dark:text-red-400">
-                                  <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>Crítico</span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-                                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                                  <span>Padrão</span>
-                                </span>
-                              )}
-                            </td>
-
-                            <td className="py-3 px-4 text-right whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => onDeleteField(obj.name, field.name)}
-                                title={`Remover linha ${obj.name} · ${field.name}`}
-                                aria-label={`Remover linha ${obj.name} campo ${field.name}`}
-                                className="p-1.5 rounded-lg text-slate-300 dark:text-slate-600 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
+                            objName={obj.name}
+                            objUsers={obj.users}
+                            objIdx={objIdx}
+                            field={field}
+                            fieldIdx={fieldIdx}
+                            rowCritical={rowCritical}
+                            activeEditKind={activeEditKind}
+                            editingDraft={activeEditKind ? editingCell!.draft : ''}
+                            criticalSet={criticalSet}
+                            editInputRef={editInputRef}
+                            onStartEdit={handleStartEdit}
+                            onChangeDraft={handleChangeDraft}
+                            onCommitEdit={commitEdit}
+                            onCancelEdit={handleCancelEdit}
+                            onEditKeyDown={handleEditKeyDown}
+                            onDeleteField={onDeleteField}
+                            onDeleteObject={onDeleteObject}
+                          />
                         );
                       })
                     )}

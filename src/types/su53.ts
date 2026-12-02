@@ -9,6 +9,7 @@ export interface LoadedFile {
   mimeType?: string;
   base64?: string;
   previewUrl?: string;
+  sourceFile?: File;
   pdfData?: ArrayBuffer;
 }
 

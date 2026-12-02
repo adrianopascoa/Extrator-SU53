@@ -344,6 +344,7 @@ export function UploadQueueSection({
                       <img
                         src={file.previewUrl}
                         alt={`Pré-visualização de ${file.name}`}
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-8 h-8 rounded-md object-cover border border-slate-300 dark:border-slate-600 shrink-0 bg-white dark:bg-slate-900"
                       />

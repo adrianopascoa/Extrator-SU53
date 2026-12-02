@@ -486,102 +486,105 @@ async function processSinglePdfDocument(
       throwIfPdfAborted(signal);
       warmUpOcrWorker();
 
+      const MAX_CONCURRENT_OCR_PAGES = Math.min(3, ocrPages.length);
+      const ocrResults: Array<OcrSU53Extraction | null> = new Array(ocrPages.length).fill(null);
       let completedOcrPages = 0;
-      const ocrPromises: Array<Promise<OcrSU53Extraction>> = [];
-      for (const { pageNum, isPureImageOnly } of ocrPages) {
-        throwIfPdfAborted(signal);
-        const page = await pdf.getPage(pageNum);
-        let directFrame: OcrRgbaFrame | null = null;
+      let nextOcrIdx = 0;
 
-        if (isPureImageOnly) {
+      const runOcrWorker = async () => {
+        while (nextOcrIdx < ocrPages.length) {
+          throwIfPdfAborted(signal);
+          const idx = nextOcrIdx++;
+          const { pageNum, isPureImageOnly } = ocrPages[idx];
+
+          const page = await pdf.getPage(pageNum);
+          let frameToProcess: OcrRgbaFrame | null = null;
+
           try {
-            const opList = await page.getOperatorList();
-            const singleImgName = findSingleUprightXObjectImageName(
-              opList.fnArray,
-              opList.argsArray
-            );
-            if (singleImgName) {
-              const imgObj = await resolvePdfImageObject(page, singleImgName);
-              if (imgObj) {
-                directFrame = tryExtractDirectXObjectFrame(imgObj, computeTargetOcrScale);
+            if (isPureImageOnly) {
+              try {
+                const opList = await page.getOperatorList();
+                const singleImgName = findSingleUprightXObjectImageName(
+                  opList.fnArray,
+                  opList.argsArray
+                );
+                if (singleImgName) {
+                  const imgObj = await resolvePdfImageObject(page, singleImgName);
+                  if (imgObj) {
+                    frameToProcess = tryExtractDirectXObjectFrame(
+                      imgObj,
+                      computeTargetOcrScale
+                    );
+                  }
+                }
+              } catch {
+                frameToProcess = null;
               }
             }
-          } catch {
-            directFrame = null;
+
+            if (!frameToProcess) {
+              const baseViewport = page.getViewport({ scale: 1 });
+              const safeW = Math.max(1, baseViewport.width);
+              const safeH = Math.max(1, baseViewport.height);
+              const maxScaleByBounds = Math.min(2800 / safeW, 2400 / safeH);
+              let scale = Math.min(2.2, Math.max(1.5, 1900 / safeW), maxScaleByBounds);
+              scale = Math.max(0.1, scale);
+
+              const renderViewport = page.getViewport({ scale });
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(renderViewport.width));
+              canvas.height = Math.max(1, Math.round(renderViewport.height));
+
+              try {
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                  ctx.fillStyle = '#ffffff';
+                  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                  await page.render({
+                    canvas,
+                    viewport: renderViewport,
+                  }).promise;
+
+                  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                  frameToProcess = {
+                    width: imgData.width,
+                    height: imgData.height,
+                    data: imgData.data,
+                    sourceScale: scale,
+                  };
+                }
+              } finally {
+                canvas.width = 0;
+                canvas.height = 0;
+              }
+            }
+          } finally {
+            page.cleanup();
           }
+
+          throwIfPdfAborted(signal);
+
+          if (frameToProcess) {
+            const res = await extractSU53FromRgbaFrame(frameToProcess, signal);
+            frameToProcess = null;
+            ocrResults[idx] = res;
+          }
+
+          completedOcrPages++;
+          onPageProgress?.({
+            completedFraction: 0.2 + 0.8 * (completedOcrPages / ocrPages.length),
+            stageLabel: `PDF OCR · pág. ${completedOcrPages} de ${ocrPages.length}`,
+          });
         }
+      };
 
-        if (directFrame) {
-          page.cleanup();
-          ocrPromises.push(
-            extractSU53FromRgbaFrame(directFrame, signal).then((res) => {
-              completedOcrPages++;
-              onPageProgress?.({
-                completedFraction: 0.2 + 0.8 * (completedOcrPages / ocrPages.length),
-                stageLabel: `PDF OCR · pág. ${completedOcrPages} de ${ocrPages.length}`,
-              });
-              return res;
-            })
-          );
-          continue;
-        }
+      await Promise.all(
+        Array.from({ length: MAX_CONCURRENT_OCR_PAGES }, () => runOcrWorker())
+      );
 
-        const baseViewport = page.getViewport({ scale: 1 });
-        const safeW = Math.max(1, baseViewport.width);
-        const safeH = Math.max(1, baseViewport.height);
-        const maxScaleByBounds = Math.min(2800 / safeW, 2400 / safeH);
-        let scale = Math.min(2.2, Math.max(1.5, 1900 / safeW), maxScaleByBounds);
-        scale = Math.max(0.1, scale);
-
-        const renderViewport = page.getViewport({ scale });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(renderViewport.width));
-        canvas.height = Math.max(1, Math.round(renderViewport.height));
-
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          canvas.width = 0;
-          canvas.height = 0;
-          page.cleanup();
-          continue;
-        }
-
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        await page.render({
-          canvas,
-          viewport: renderViewport,
-        }).promise;
-
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        canvas.width = 0;
-        canvas.height = 0;
-        page.cleanup();
-        throwIfPdfAborted(signal);
-
-        ocrPromises.push(
-          extractSU53FromRgbaFrame(
-            {
-              width: imgData.width,
-              height: imgData.height,
-              data: imgData.data,
-              sourceScale: scale,
-            },
-            signal
-          ).then((res) => {
-            completedOcrPages++;
-            onPageProgress?.({
-              completedFraction: 0.2 + 0.8 * (completedOcrPages / ocrPages.length),
-              stageLabel: `PDF OCR · pág. ${completedOcrPages} de ${ocrPages.length}`,
-            });
-            return res;
-          })
-        );
-      }
-
-      const ocrResults = await Promise.all(ocrPromises);
       for (const res of ocrResults) {
+        if (!res) continue;
         if (res.user && !docMeta.user) docMeta.user = res.user;
         if (res.system && !docMeta.system) docMeta.system = res.system;
         if (res.client && !docMeta.client) docMeta.client = res.client;

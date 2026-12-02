@@ -590,32 +590,52 @@ export async function extractSU53FromBatch(
   if (imageFiles.length > 0) {
     checkAborted();
     const { extractSU53DataFromSingleImage } = await import('./su53ImageOcr');
-    for (const imgFile of imageFiles) {
-      checkAborted();
-      onProgress?.({
-        currentFileIndex: completedFiles + 1,
-        totalFiles,
-        completedUnits: completedFiles,
-        totalUnits: totalFiles,
-        currentFileName: imgFile.name,
-        stageLabel: 'Executando OCR local',
-      });
-      const extraction = await extractSU53DataFromSingleImage(imgFile, signal);
+    const imageExtractions: Array<OcrSU53Extraction | null> = new Array(
+      imageFiles.length
+    ).fill(null);
+    let nextImgIdx = 0;
+    const concurrency = Math.min(2, imageFiles.length);
+
+    const runImageWorker = async () => {
+      while (nextImgIdx < imageFiles.length) {
+        checkAborted();
+        const idx = nextImgIdx++;
+        const imgFile = imageFiles[idx];
+        onProgress?.({
+          currentFileIndex: Math.min(totalFiles, completedFiles + 1),
+          totalFiles,
+          completedUnits: completedFiles,
+          totalUnits: totalFiles,
+          currentFileName: imgFile.name,
+          stageLabel:
+            concurrency > 1
+              ? 'Executando OCR local em paralelo'
+              : 'Executando OCR local',
+        });
+        const extraction = await extractSU53DataFromSingleImage(imgFile, signal);
+        imageExtractions[idx] = extraction;
+        completedFiles++;
+        onProgress?.({
+          currentFileIndex: Math.min(totalFiles, completedFiles),
+          totalFiles,
+          completedUnits: completedFiles,
+          totalUnits: totalFiles,
+          currentFileName: imgFile.name,
+          stageLabel: 'OCR concluído',
+        });
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => runImageWorker()));
+
+    for (const extraction of imageExtractions) {
+      if (!extraction) continue;
       totalRowsProcessed += mergeStructuredExtractionsIntoMaps(
         [extraction],
         objectsMap,
         identifiedUsersSet,
         systemsSet
       );
-      completedFiles++;
-      onProgress?.({
-        currentFileIndex: Math.min(totalFiles, completedFiles),
-        totalFiles,
-        completedUnits: completedFiles,
-        totalUnits: totalFiles,
-        currentFileName: imgFile.name,
-        stageLabel: 'OCR concluído',
-      });
     }
   }
 
