@@ -1000,9 +1000,9 @@ export default function App() {
             className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0"
           >
             <img
-              src="/assets/aistudio/SAP_Logo_-_Colored_-_32x32_3644d71f.png"
-              alt="SAP"
-              className="h-8 w-8 object-contain shrink-0"
+              src="/logo-sap-basis.png"
+              alt="SAP Basis - Extrator SU53"
+              className="h-9 w-9 object-contain shrink-0 bg-transparent border-0"
             />
             <span>
               Extrator <span className="text-sap-600 dark:text-sky-400">SU53</span>

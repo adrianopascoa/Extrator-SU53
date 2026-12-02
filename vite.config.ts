@@ -15,13 +15,15 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
+          'favicon.ico',
+          'favicon-32x32.png',
           'apple-touch-icon.png',
-          'assets/aistudio/SAP_Logo_-_Colored_-_32x32_3644d71f.png',
+          'logo-sap-basis.png',
         ],
         manifest: {
           id: '/',
           name: 'Extrator SU53',
-          short_name: 'SU53',
+          short_name: 'Extrator SU53',
           description:
             'Consolidador inteligente de logs de autorização SU53 em lote com processamento 100% local no navegador.',
           theme_color: '#0070f2',
