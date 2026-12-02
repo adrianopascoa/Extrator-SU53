@@ -48,4 +48,13 @@ export interface ToastItem {
   type: 'success' | 'error';
 }
 
+export interface BatchProgressState {
+  currentFileIndex: number;
+  totalFiles: number;
+  completedUnits: number;
+  totalUnits: number;
+  currentFileName: string;
+  stageLabel: string;
+}
+
 export type OutputViewMode = 'console' | 'table';

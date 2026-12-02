@@ -348,7 +348,28 @@ function buildLinesFromPdfTextItems(
   };
 }
 
-async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Extraction[]> {
+export interface PdfExtractionOptions {
+  signal?: AbortSignal;
+  onPageProgress?: (detail: {
+    completedFraction: number;
+    stageLabel: string;
+  }) => void;
+}
+
+function throwIfPdfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Extração cancelada pelo usuário.', 'AbortError');
+  }
+}
+
+async function processSinglePdfDocument(
+  pdfFile: LoadedFile,
+  options?: PdfExtractionOptions
+): Promise<OcrSU53Extraction[]> {
+  const signal = options?.signal;
+  const onPageProgress = options?.onPageProgress;
+
+  throwIfPdfAborted(signal);
   if (!pdfFile.pdfData) {
     throw new Error(`O arquivo PDF "${pdfFile.name}" não possui conteúdo legível.`);
   }
@@ -360,6 +381,11 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
     disableFontFace: true,
   });
 
+  const onAbort = () => {
+    void loadingTask.destroy().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   const pdf: PDFDocumentProxy = await loadingTask.promise;
   const MAX_PDF_PAGES = 50;
   const docMeta = {
@@ -369,6 +395,7 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
   };
 
   try {
+    throwIfPdfAborted(signal);
     if (pdf.numPages > MAX_PDF_PAGES) {
       throw new Error(
         `O arquivo PDF "${pdfFile.name}" possui ${pdf.numPages} páginas e excede o limite de ${MAX_PDF_PAGES} páginas para processamento local.`
@@ -380,8 +407,15 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
 
     // Fase 1: Extração paralela da camada de texto digital em lotes de 6 páginas
     const TEXT_BATCH_SIZE = 6;
+    let scannedTextPages = 0;
     for (let startPage = 1; startPage <= pdf.numPages; startPage += TEXT_BATCH_SIZE) {
+      throwIfPdfAborted(signal);
       const endPage = Math.min(pdf.numPages, startPage + TEXT_BATCH_SIZE - 1);
+      onPageProgress?.({
+        completedFraction: Math.min(0.95, scannedTextPages / Math.max(1, pdf.numPages)),
+        stageLabel: `PDF · lendo texto (pág. ${startPage}–${endPage} de ${pdf.numPages})`,
+      });
+
       const pageNums = Array.from(
         { length: endPage - startPage + 1 },
         (_, idx) => startPage + idx
@@ -389,6 +423,7 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
 
       const batchResults = await Promise.all(
         pageNums.map(async (pageNum) => {
+          throwIfPdfAborted(signal);
           const page = await pdf.getPage(pageNum);
           const baseViewport = page.getViewport({ scale: 1 });
           const textContent = await page.getTextContent();
@@ -420,6 +455,7 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
         })
       );
 
+      scannedTextPages = endPage;
       for (const item of batchResults) {
         if (item.textParsed.user && !docMeta.user) docMeta.user = item.textParsed.user;
         if (item.textParsed.system && !docMeta.system) docMeta.system = item.textParsed.system;
@@ -435,16 +471,25 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
 
     // Fase 2: Extração direta de XObject de imagem (quando aplicável) ou rasterização em canvas + OCR paralelo
     if (ocrPages.length > 0) {
+      throwIfPdfAborted(signal);
+      onPageProgress?.({
+        completedFraction: 0.2,
+        stageLabel: `PDF OCR · preparando ${ocrPages.length} pág.`,
+      });
+
       const ocrModulePromise = import('./su53ImageOcr');
       const {
         computeTargetOcrScale,
         extractSU53FromRgbaFrame,
         warmUpOcrWorker,
       } = await ocrModulePromise;
+      throwIfPdfAborted(signal);
       warmUpOcrWorker();
 
+      let completedOcrPages = 0;
       const ocrPromises: Array<Promise<OcrSU53Extraction>> = [];
       for (const { pageNum, isPureImageOnly } of ocrPages) {
+        throwIfPdfAborted(signal);
         const page = await pdf.getPage(pageNum);
         let directFrame: OcrRgbaFrame | null = null;
 
@@ -468,7 +513,16 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
 
         if (directFrame) {
           page.cleanup();
-          ocrPromises.push(extractSU53FromRgbaFrame(directFrame));
+          ocrPromises.push(
+            extractSU53FromRgbaFrame(directFrame, signal).then((res) => {
+              completedOcrPages++;
+              onPageProgress?.({
+                completedFraction: 0.2 + 0.8 * (completedOcrPages / ocrPages.length),
+                stageLabel: `PDF OCR · pág. ${completedOcrPages} de ${ocrPages.length}`,
+              });
+              return res;
+            })
+          );
           continue;
         }
 
@@ -504,13 +558,24 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
         canvas.width = 0;
         canvas.height = 0;
         page.cleanup();
+        throwIfPdfAborted(signal);
 
         ocrPromises.push(
-          extractSU53FromRgbaFrame({
-            width: imgData.width,
-            height: imgData.height,
-            data: imgData.data,
-            sourceScale: scale,
+          extractSU53FromRgbaFrame(
+            {
+              width: imgData.width,
+              height: imgData.height,
+              data: imgData.data,
+              sourceScale: scale,
+            },
+            signal
+          ).then((res) => {
+            completedOcrPages++;
+            onPageProgress?.({
+              completedFraction: 0.2 + 0.8 * (completedOcrPages / ocrPages.length),
+              stageLabel: `PDF OCR · pág. ${completedOcrPages} de ${ocrPages.length}`,
+            });
+            return res;
           })
         );
       }
@@ -524,6 +589,7 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
       }
     }
 
+    throwIfPdfAborted(signal);
     return pageExtractions.map((extraction) => ({
       ...extraction,
       user: extraction.user ?? docMeta.user,
@@ -531,18 +597,30 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
       client: extraction.client ?? docMeta.client,
     }));
   } finally {
-    await loadingTask.destroy();
+    signal?.removeEventListener('abort', onAbort);
+    await loadingTask.destroy().catch(() => {});
   }
 }
 
+export async function extractSU53DataFromSinglePdf(
+  pdfFile: LoadedFile,
+  options?: PdfExtractionOptions
+): Promise<OcrSU53Extraction[]> {
+  throwIfPdfAborted(options?.signal);
+  ensurePdfWorkerConfigured();
+  return processSinglePdfDocument(pdfFile, options);
+}
+
 export async function extractSU53DataFromPdfs(
-  pdfFiles: LoadedFile[]
+  pdfFiles: LoadedFile[],
+  options?: PdfExtractionOptions
 ): Promise<OcrSU53Extraction[]> {
   if (pdfFiles.length === 0) return [];
+  throwIfPdfAborted(options?.signal);
   ensurePdfWorkerConfigured();
 
   const perFileResults = await Promise.all(
-    pdfFiles.map((pdfFile) => processSinglePdfDocument(pdfFile))
+    pdfFiles.map((pdfFile) => processSinglePdfDocument(pdfFile, options))
   );
   return perFileResults.flat();
 }

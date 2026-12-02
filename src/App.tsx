@@ -8,6 +8,7 @@ import { ToastStack } from './components/ToastStack';
 import { UploadQueueSection } from './components/UploadQueueSection';
 import {
   BatchExtractionResult,
+  BatchProgressState,
   ExtractedField,
   ExtractedObject,
   LoadedFile,
@@ -60,6 +61,12 @@ const MAX_TOTAL_QUEUE_BYTES = 150 * 1024 * 1024;
 const HISTORY_STORAGE_KEY = 'sap_su53_local_sessions_v1';
 const THEME_STORAGE_KEY = 'sap_su53_theme_v1';
 const MAX_SAVED_SESSIONS = 8;
+const MAX_UNDO_STEPS = 25;
+
+interface ResultHistoryState {
+  current: BatchExtractionResult | null;
+  past: BatchExtractionResult[];
+}
 
 function sanitizeDownloadFilenamePart(raw: string): string {
   return raw
@@ -260,13 +267,18 @@ function decodeHtmlArrayBuffer(buffer: ArrayBuffer): string {
 export default function App() {
   const [loadedFiles, setLoadedFiles] = useState<LoadedFile[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [extractionResult, setExtractionResult] =
-    useState<BatchExtractionResult | null>(null);
+  const [extractionProgress, setExtractionProgress] =
+    useState<BatchProgressState | null>(null);
+  const [resultState, setResultState] = useState<ResultHistoryState>({
+    current: null,
+    past: [],
+  });
+  const extractionResult = resultState.current;
+  const hasManualEdits = resultState.past.length > 0;
   const [selectedUser, setSelectedUser] = useState<string>('ALL');
   const [filterQuery, setFilterQuery] = useState('');
   const [onlyCritical, setOnlyCritical] = useState(false);
   const [viewMode, setViewMode] = useState<OutputViewMode>('console');
-  const [hasManualEdits, setHasManualEdits] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [activeNav, setActiveNav] = useState<'importacao' | 'resumo' | 'log-consolidado'>('importacao');
   const [isGuideOpen, setIsGuideOpen] = useState(false);
@@ -276,6 +288,13 @@ export default function App() {
   const [sessions, setSessions] = useState<SavedExtractionSession[]>(() => loadSavedSessions());
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
   const resultsAnchorRef = useRef<HTMLDivElement>(null);
+  const extractionAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      extractionAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     const isDark = theme === 'dark';
@@ -508,13 +527,17 @@ export default function App() {
   }, []);
 
   const handleClearAll = useCallback(() => {
+    extractionAbortRef.current?.abort();
     setLoadedFiles([]);
-    setExtractionResult(null);
+    setResultState({ current: null, past: [] });
     setSelectedUser('ALL');
     setFilterQuery('');
     setOnlyCritical(false);
-    setHasManualEdits(false);
     setActiveNav('importacao');
+  }, []);
+
+  const handleCancelExtraction = useCallback(() => {
+    extractionAbortRef.current?.abort();
   }, []);
 
   const runExtractionOnFiles = useCallback(
@@ -524,14 +547,31 @@ export default function App() {
         return;
       }
 
+      const controller = new AbortController();
+      extractionAbortRef.current = controller;
       setIsProcessing(true);
+      setExtractionProgress({
+        currentFileIndex: 1,
+        totalFiles: filesToProcess.length,
+        completedUnits: 0,
+        totalUnits: filesToProcess.length,
+        currentFileName: filesToProcess[0]?.name || '',
+        stageLabel: 'Iniciando extração local...',
+      });
+
       try {
-        const result = await extractSU53FromBatch(filesToProcess, criticalItems);
-        setExtractionResult(result);
+        const result = await extractSU53FromBatch(filesToProcess, criticalItems, {
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (!controller.signal.aborted) {
+              setExtractionProgress(progress);
+            }
+          },
+        });
+        setResultState({ current: result, past: [] });
         setSelectedUser('ALL');
         setFilterQuery('');
         setOnlyCritical(false);
-        setHasManualEdits(false);
         setActiveNav('log-consolidado');
 
         const newSession: SavedExtractionSession = {
@@ -557,13 +597,27 @@ export default function App() {
           });
         });
       } catch (err) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : 'Erro ao processar os arquivos selecionados.';
-        showToast(message, 'error');
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          (typeof DOMException !== 'undefined' &&
+            err instanceof DOMException &&
+            err.name === 'AbortError');
+        if (isAbort) {
+          showToast('Extração em lote cancelada.');
+        } else {
+          const message =
+            err instanceof Error
+              ? err.message
+              : 'Erro ao processar os arquivos selecionados.';
+          showToast(message, 'error');
+        }
       } finally {
+        if (extractionAbortRef.current === controller) {
+          extractionAbortRef.current = null;
+        }
         setIsProcessing(false);
+        setExtractionProgress(null);
       }
     },
     [criticalItems, persistSessions, sessions, showToast]
@@ -577,8 +631,10 @@ export default function App() {
     (nextItems: string[]) => {
       const saved = saveCriticalItems(nextItems);
       setCriticalItems(saved);
-      setExtractionResult((prev) =>
-        prev ? reapplyCriticalRules(prev, saved) : prev
+      setResultState((prev) =>
+        prev.current
+          ? { ...prev, current: reapplyCriticalRules(prev.current, saved) }
+          : prev
       );
     },
     []
@@ -590,12 +646,12 @@ export default function App() {
       const cleanedNew = newName.trim().toUpperCase();
       if (!cleanedNew || cleanedNew === oldName) return;
 
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
-        const sourceObj = prev.objects.find((o) => o.name === oldName);
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        const sourceObj = prev.current.objects.find((o) => o.name === oldName);
         if (!sourceObj) return prev;
 
-        const targetObj = prev.objects.find((o) => o.name === cleanedNew);
+        const targetObj = prev.current.objects.find((o) => o.name === cleanedNew);
         let nextObjects: ExtractedObject[];
 
         if (targetObj) {
@@ -605,7 +661,9 @@ export default function App() {
             mergedFieldsMap.set(f.name, {
               ...f,
               values: [...f.values],
-              valuesByUser: f.valuesByUser ? { ...f.valuesByUser } : undefined,
+              valuesByUser: f.valuesByUser
+                ? createSafeUserValuesMap(f.valuesByUser)
+                : undefined,
             })
           );
 
@@ -615,7 +673,9 @@ export default function App() {
               mergedFieldsMap.set(f.name, {
                 ...f,
                 values: [...f.values],
-                valuesByUser: f.valuesByUser ? { ...f.valuesByUser } : undefined,
+                valuesByUser: f.valuesByUser
+                  ? createSafeUserValuesMap(f.valuesByUser)
+                  : undefined,
               });
             } else {
               existing.values = Array.from(new Set([...existing.values, ...f.values]));
@@ -638,7 +698,7 @@ export default function App() {
             new Set([...(targetObj.users || []), ...(sourceObj.users || [])])
           );
 
-          nextObjects = prev.objects
+          nextObjects = prev.current.objects
             .filter((o) => o.name !== oldName)
             .map((o) =>
               o.name === cleanedNew
@@ -650,15 +710,21 @@ export default function App() {
                 : o
             );
         } else {
-          nextObjects = prev.objects.map((o) =>
+          nextObjects = prev.current.objects.map((o) =>
             o.name === oldName ? { ...o, name: cleanedNew } : o
           );
         }
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast(`Objeto atualizado para ${cleanedNew}.`);
     },
     [criticalItems, showToast]
@@ -681,9 +747,11 @@ export default function App() {
       );
       if (cleanedUsers.length === 0) return;
 
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
-        const nextObjects = prev.objects.map((obj) => {
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        if (!prev.current.objects.some((obj) => obj.name === objectName)) return prev;
+
+        const nextObjects = prev.current.objects.map((obj) => {
           if (obj.name !== objectName) return obj;
           const updatedFields = obj.fields.map((f) => {
             const nextByUser = createSafeUserValuesMap();
@@ -708,10 +776,16 @@ export default function App() {
           };
         });
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast(`Usuário(s) de ${objectName} atualizado(s).`);
     },
     [criticalItems, showToast]
@@ -722,9 +796,14 @@ export default function App() {
       const cleanedNew = newFieldName.trim().toUpperCase();
       if (!cleanedNew || cleanedNew === oldFieldName) return;
 
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
-        const nextObjects = prev.objects.map((obj) => {
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        const targetObject = prev.current.objects.find((o) => o.name === objectName);
+        if (!targetObject || !targetObject.fields.some((f) => f.name === oldFieldName)) {
+          return prev;
+        }
+
+        const nextObjects = prev.current.objects.map((obj) => {
           if (obj.name !== objectName) return obj;
 
           const sourceField = obj.fields.find((f) => f.name === oldFieldName);
@@ -753,10 +832,16 @@ export default function App() {
           };
         });
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast(`Campo atualizado para ${cleanedNew}.`);
     },
     [criticalItems, showToast]
@@ -764,9 +849,14 @@ export default function App() {
 
   const handleUpdateFieldValues = useCallback(
     (objectName: string, fieldName: string, newValues: string[]) => {
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
-        const nextObjects = prev.objects.map((obj) => {
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        const targetObject = prev.current.objects.find((o) => o.name === objectName);
+        if (!targetObject || !targetObject.fields.some((f) => f.name === fieldName)) {
+          return prev;
+        }
+
+        const nextObjects = prev.current.objects.map((obj) => {
           if (obj.name !== objectName) return obj;
           return {
             ...obj,
@@ -805,10 +895,16 @@ export default function App() {
           };
         });
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast(`Valores de ${objectName} (${fieldName}) atualizados.`);
     },
     [criticalItems, selectedUser, showToast]
@@ -816,9 +912,14 @@ export default function App() {
 
   const handleDeleteField = useCallback(
     (objectName: string, fieldName: string) => {
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
-        const nextObjects = prev.objects
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        const targetObject = prev.current.objects.find((o) => o.name === objectName);
+        if (!targetObject || !targetObject.fields.some((f) => f.name === fieldName)) {
+          return prev;
+        }
+
+        const nextObjects = prev.current.objects
           .map((obj) => {
             if (obj.name !== objectName) return obj;
             return {
@@ -828,23 +929,64 @@ export default function App() {
           })
           .filter((obj) => obj.fields.length > 0);
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast(`Linha ${objectName} · ${fieldName} removida.`);
     },
     [criticalItems, showToast]
   );
 
+  const handleDeleteObject = useCallback(
+    (objectName: string) => {
+      setResultState((prev) => {
+        if (!prev.current) return prev;
+        const nextObjects = prev.current.objects.filter((o) => o.name !== objectName);
+        if (nextObjects.length === prev.current.objects.length) return prev;
+
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
+      });
+
+      showToast(`Objeto ${objectName} removido da revisão.`);
+    },
+    [criticalItems, showToast]
+  );
+
+  const handleUndoEdit = useCallback(() => {
+    if (resultState.past.length === 0) return;
+    setResultState((prev) => {
+      if (prev.past.length === 0) return prev;
+      const previousSnapshot = prev.past[prev.past.length - 1];
+      return {
+        current: reapplyCriticalRules(previousSnapshot, criticalItems),
+        past: prev.past.slice(0, -1),
+      };
+    });
+    showToast('Última edição desfeita.');
+  }, [criticalItems, resultState.past.length, showToast]);
+
   const handleApplyConsoleEdit = useCallback(
     (plainText: string, scopedUser: string) => {
       const criticalSet = buildCriticalSet(criticalItems);
-      setExtractionResult((prev) => {
-        if (!prev) return prev;
+      setResultState((prev) => {
+        if (!prev.current) return prev;
         const parsedObjects = parsePlainSU53OutputToObjects(
           plainText,
-          prev.objects,
+          prev.current.objects,
           criticalSet,
           scopedUser
         );
@@ -857,7 +999,7 @@ export default function App() {
           nextObjects = parsedObjects;
         } else {
           const userScoped = projectObjectsForUser(
-            prev.objects,
+            prev.current.objects,
             scopedUser,
             criticalSet
           );
@@ -869,7 +1011,7 @@ export default function App() {
           const visibleNames = new Set(visibleBeforeEdit.map((o) => o.name));
           const parsedByName = new Map(parsedObjects.map((o) => [o.name, o]));
 
-          const preserved = prev.objects.filter((o) => {
+          const preserved = prev.current.objects.filter((o) => {
             if (!visibleNames.has(o.name)) return true;
             // Se era multi-usuário e editou só um usuário, mantém os dados dos outros usuários
             if (scopedUser !== 'ALL' && o.users.length > 1) return true;
@@ -884,8 +1026,10 @@ export default function App() {
                 const updatedFields = obj.fields
                   .map((f) => {
                     if (!f.valuesByUser) return f;
-                    const rest = { ...f.valuesByUser };
-                    delete rest[scopedUser];
+                    const rest = createSafeUserValuesMap(f.valuesByUser);
+                    if (isSafeObjectKey(scopedUser)) {
+                      delete rest[scopedUser];
+                    }
                     return {
                       ...f,
                       valuesByUser: rest,
@@ -935,10 +1079,16 @@ export default function App() {
           nextObjects = [...mergedPreserved, ...Array.from(parsedByName.values())];
         }
 
-        return reapplyCriticalRules({ ...prev, objects: nextObjects }, criticalItems);
+        const nextResult = reapplyCriticalRules(
+          { ...prev.current, objects: nextObjects },
+          criticalItems
+        );
+        return {
+          current: nextResult,
+          past: [...prev.past.slice(-(MAX_UNDO_STEPS - 1)), prev.current],
+        };
       });
 
-      setHasManualEdits(true);
       showToast('Texto do console atualizado.');
     },
     [criticalItems, filterQuery, onlyCritical, showToast]
@@ -1049,11 +1199,13 @@ export default function App() {
 
   const handleRestoreSession = useCallback(
     (session: SavedExtractionSession) => {
-      setExtractionResult(reapplyCriticalRules(session.result, criticalItems));
+      setResultState({
+        current: reapplyCriticalRules(session.result, criticalItems),
+        past: [],
+      });
       setSelectedUser('ALL');
       setFilterQuery('');
       setOnlyCritical(false);
-      setHasManualEdits(false);
       setIsHistoryOpen(false);
       setActiveNav('log-consolidado');
       showToast('Sessão restaurada com sucesso.');
@@ -1240,10 +1392,12 @@ export default function App() {
         <UploadQueueSection
           loadedFiles={loadedFiles}
           isProcessing={isProcessing}
+          extractionProgress={extractionProgress}
           onAddFiles={handleAddFiles}
           onRemoveFile={handleRemoveFile}
           onClearAll={handleClearAll}
           onExecute={handleExecute}
+          onCancel={handleCancelExtraction}
         />
 
         <div ref={resultsAnchorRef} className="scroll-mt-20">
@@ -1255,6 +1409,7 @@ export default function App() {
             onlyCritical={onlyCritical}
             viewMode={viewMode}
             hasManualEdits={hasManualEdits}
+            undoCount={resultState.past.length}
             onSelectedUserChange={setSelectedUser}
             onFilterQueryChange={setFilterQuery}
             onToggleOnlyCritical={() => setOnlyCritical((prev) => !prev)}
@@ -1268,7 +1423,9 @@ export default function App() {
             onUpdateFieldName={handleUpdateFieldName}
             onUpdateFieldValues={handleUpdateFieldValues}
             onDeleteField={handleDeleteField}
+            onDeleteObject={handleDeleteObject}
             onApplyConsoleEdit={handleApplyConsoleEdit}
+            onUndo={handleUndoEdit}
           />
         </div>
       </main>

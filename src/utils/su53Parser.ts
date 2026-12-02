@@ -1,5 +1,6 @@
 import {
   BatchExtractionResult,
+  BatchProgressState,
   ExtractedField,
   ExtractedObject,
   LoadedFile,
@@ -527,10 +528,26 @@ function mergeStructuredExtractionsIntoMaps(
   return totalRows;
 }
 
+export interface BatchExtractionOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: BatchProgressState) => void;
+}
+
 export async function extractSU53FromBatch(
   filesArray: LoadedFile[],
-  criticalItems?: string[]
+  criticalItems?: string[],
+  options?: BatchExtractionOptions
 ): Promise<BatchExtractionResult> {
+  const signal = options?.signal;
+  const onProgress = options?.onProgress;
+
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Extração cancelada pelo usuário.', 'AbortError');
+    }
+  };
+
+  checkAborted();
   const criticalSet = buildCriticalSet(criticalItems);
   const objectsMap = new Map<string, InternalObjectAccumulator>();
   const identifiedUsersSet = new Set<string>();
@@ -540,47 +557,114 @@ export async function extractSU53FromBatch(
   const htmlFiles = filesArray.filter((f) => f.kind === 'html');
   const imageFiles = filesArray.filter((f) => f.kind === 'image');
   const pdfFiles = filesArray.filter((f) => f.kind === 'pdf');
+  const totalFiles = filesArray.length;
+  let completedFiles = 0;
 
-  if (htmlFiles.length > 0) {
+  for (const htmlFile of htmlFiles) {
+    checkAborted();
+    onProgress?.({
+      currentFileIndex: completedFiles + 1,
+      totalFiles,
+      completedUnits: completedFiles,
+      totalUnits: totalFiles,
+      currentFileName: htmlFile.name,
+      stageLabel: 'Lendo relatório HTML',
+    });
     totalRowsProcessed += parseHTMLFilesIntoMaps(
-      htmlFiles,
+      [htmlFile],
       objectsMap,
       identifiedUsersSet,
       systemsSet
     );
+    completedFiles++;
+    onProgress?.({
+      currentFileIndex: Math.min(totalFiles, completedFiles),
+      totalFiles,
+      completedUnits: completedFiles,
+      totalUnits: totalFiles,
+      currentFileName: htmlFile.name,
+      stageLabel: 'HTML processado',
+    });
   }
 
-  const [imageResponses, pdfResponses] = await Promise.all([
-    imageFiles.length > 0
-      ? import('./su53ImageOcr').then(({ extractSU53DataFromImages }) =>
-          extractSU53DataFromImages(imageFiles)
-        )
-      : Promise.resolve([]),
-    pdfFiles.length > 0
-      ? import('./su53PdfExtractor').then(({ extractSU53DataFromPdfs }) =>
-          extractSU53DataFromPdfs(pdfFiles)
-        )
-      : Promise.resolve([]),
-  ]);
-
-  if (imageResponses.length > 0) {
-    totalRowsProcessed += mergeStructuredExtractionsIntoMaps(
-      imageResponses,
-      objectsMap,
-      identifiedUsersSet,
-      systemsSet
-    );
+  if (imageFiles.length > 0) {
+    checkAborted();
+    const { extractSU53DataFromSingleImage } = await import('./su53ImageOcr');
+    for (const imgFile of imageFiles) {
+      checkAborted();
+      onProgress?.({
+        currentFileIndex: completedFiles + 1,
+        totalFiles,
+        completedUnits: completedFiles,
+        totalUnits: totalFiles,
+        currentFileName: imgFile.name,
+        stageLabel: 'Executando OCR local',
+      });
+      const extraction = await extractSU53DataFromSingleImage(imgFile, signal);
+      totalRowsProcessed += mergeStructuredExtractionsIntoMaps(
+        [extraction],
+        objectsMap,
+        identifiedUsersSet,
+        systemsSet
+      );
+      completedFiles++;
+      onProgress?.({
+        currentFileIndex: Math.min(totalFiles, completedFiles),
+        totalFiles,
+        completedUnits: completedFiles,
+        totalUnits: totalFiles,
+        currentFileName: imgFile.name,
+        stageLabel: 'OCR concluído',
+      });
+    }
   }
 
-  if (pdfResponses.length > 0) {
-    totalRowsProcessed += mergeStructuredExtractionsIntoMaps(
-      pdfResponses,
-      objectsMap,
-      identifiedUsersSet,
-      systemsSet
-    );
+  if (pdfFiles.length > 0) {
+    checkAborted();
+    const { extractSU53DataFromSinglePdf } = await import('./su53PdfExtractor');
+    for (const pdfFile of pdfFiles) {
+      checkAborted();
+      const baseCompleted = completedFiles;
+      onProgress?.({
+        currentFileIndex: baseCompleted + 1,
+        totalFiles,
+        completedUnits: baseCompleted,
+        totalUnits: totalFiles,
+        currentFileName: pdfFile.name,
+        stageLabel: 'Abrindo documento PDF',
+      });
+      const pdfExtractions = await extractSU53DataFromSinglePdf(pdfFile, {
+        signal,
+        onPageProgress: ({ completedFraction, stageLabel }) => {
+          onProgress?.({
+            currentFileIndex: baseCompleted + 1,
+            totalFiles,
+            completedUnits: Math.min(totalFiles, baseCompleted + completedFraction),
+            totalUnits: totalFiles,
+            currentFileName: pdfFile.name,
+            stageLabel,
+          });
+        },
+      });
+      totalRowsProcessed += mergeStructuredExtractionsIntoMaps(
+        pdfExtractions,
+        objectsMap,
+        identifiedUsersSet,
+        systemsSet
+      );
+      completedFiles++;
+      onProgress?.({
+        currentFileIndex: Math.min(totalFiles, completedFiles),
+        totalFiles,
+        completedUnits: completedFiles,
+        totalUnits: totalFiles,
+        currentFileName: pdfFile.name,
+        stageLabel: 'PDF processado',
+      });
+    }
   }
 
+  checkAborted();
   if (objectsMap.size === 0) {
     throw new Error(
       'Nenhum objeto de autorização da SU53 foi encontrado nos arquivos selecionados.'

@@ -15,6 +15,7 @@ import {
   Table2,
   Terminal,
   Trash2,
+  Undo2,
   Users,
   X,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ interface ResultWorkspaceProps {
   onlyCritical: boolean;
   viewMode: OutputViewMode;
   hasManualEdits: boolean;
+  undoCount: number;
   onSelectedUserChange: (user: string) => void;
   onFilterQueryChange: (val: string) => void;
   onToggleOnlyCritical: () => void;
@@ -59,7 +61,9 @@ interface ResultWorkspaceProps {
   onUpdateFieldName: (objectName: string, oldFieldName: string, newFieldName: string) => void;
   onUpdateFieldValues: (objectName: string, fieldName: string, newValues: string[]) => void;
   onDeleteField: (objectName: string, fieldName: string) => void;
+  onDeleteObject: (objectName: string) => void;
   onApplyConsoleEdit: (plainText: string, scopedUser: string) => void;
+  onUndo: () => void;
 }
 
 export function ResultWorkspace({
@@ -70,6 +74,7 @@ export function ResultWorkspace({
   onlyCritical,
   viewMode,
   hasManualEdits,
+  undoCount,
   onSelectedUserChange,
   onFilterQueryChange,
   onToggleOnlyCritical,
@@ -83,7 +88,9 @@ export function ResultWorkspace({
   onUpdateFieldName,
   onUpdateFieldValues,
   onDeleteField,
+  onDeleteObject,
   onApplyConsoleEdit,
+  onUndo,
 }: ResultWorkspaceProps) {
   const [editingCell, setEditingCell] = useState<EditingCellState | null>(null);
   const [isConsoleEditing, setIsConsoleEditing] = useState(false);
@@ -120,6 +127,29 @@ export function ResultWorkspace({
       setIsConsoleEditing(false);
     }
   }, [viewMode]);
+
+  useEffect(() => {
+    if (undoCount === 0) return;
+    const handleUndoShortcut = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== 'z') {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (editingCell || isConsoleEditing) return;
+      e.preventDefault();
+      onUndo();
+    };
+    window.addEventListener('keydown', handleUndoShortcut);
+    return () => window.removeEventListener('keydown', handleUndoShortcut);
+  }, [editingCell, isConsoleEditing, onUndo, undoCount]);
 
   if (!result) {
     return (
@@ -389,6 +419,17 @@ export function ResultWorkspace({
                   <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-300 text-[11px] font-semibold">
                     Editado manualmente
                   </span>
+                )}
+                {undoCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onUndo}
+                    title="Desfazer última edição (Ctrl+Z)"
+                    className="min-h-[26px] px-2.5 py-0.5 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sap-500"
+                  >
+                    <Undo2 className="w-3 h-3 text-sap-600 dark:text-sky-400" aria-hidden="true" />
+                    <span>Desfazer ({undoCount})</span>
+                  </button>
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -929,24 +970,35 @@ export function ResultWorkspace({
                                     </button>
                                   </div>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setEditingCell({
-                                        kind: 'object',
-                                        objectName: obj.name,
-                                        draft: obj.name,
-                                      })
-                                    }
-                                    title="Clique para editar o nome do objeto"
-                                    className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
-                                  >
-                                    <span>{obj.name}</span>
-                                    <Pencil
-                                      className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  </button>
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingCell({
+                                          kind: 'object',
+                                          objectName: obj.name,
+                                          draft: obj.name,
+                                        })
+                                      }
+                                      title="Clique para editar o nome do objeto"
+                                      className="inline-flex items-center gap-1.5 text-left hover:text-sap-600 dark:hover:text-sky-400 rounded px-1.5 -mx-1.5 py-0.5 hover:bg-sap-50/70 dark:hover:bg-slate-800 transition-colors"
+                                    >
+                                      <span>{obj.name}</span>
+                                      <Pencil
+                                        className="w-3 h-3 text-slate-300 dark:text-slate-600 group-hover:text-sap-500 dark:group-hover:text-sky-400 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeleteObject(obj.name)}
+                                      title={`Remover objeto ${obj.name} por completo`}
+                                      aria-label={`Remover objeto ${obj.name} completo`}
+                                      className="p-1 rounded text-slate-300 dark:text-slate-600 opacity-70 group-hover:opacity-100 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/60 transition-colors shrink-0"
+                                    >
+                                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                    </button>
+                                  </div>
                                 )
                               ) : (
                                 ''

@@ -61,6 +61,43 @@ function getOcrPoolSize(): number {
   return 2;
 }
 
+function createAbortError(): DOMException {
+  return new DOMException('Extração cancelada pelo usuário.', 'AbortError');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(createAbortError());
+    };
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
 let primaryWorkerPromise: Promise<Worker> | null = null;
 let schedulerPromise: Promise<Scheduler> | null = null;
 let schedulerReady = false;
@@ -753,18 +790,30 @@ const OCR_OUTPUT_OPTIONS = { text: false, tsv: true, blocks: false };
 
 async function recognizePreparedImage(
   prep: PreparedOcrImage,
-  desiredTailStrips: number
+  desiredTailStrips: number,
+  signal?: AbortSignal
 ): Promise<OcrSU53Extraction> {
+  throwIfAborted(signal);
+
   if (prep.maxY < prep.minY) {
     const fallbackStrip: OcrStrip = {
       blob: encodeGrayscalePgmBlob(prep.gray, prep.w, prep.h),
       xOffset: 0,
       yOffset: 0,
     };
-    const worker = schedulerReady ? null : await getPrimaryWorker();
+    const worker = schedulerReady ? null : await raceWithAbort(getPrimaryWorker(), signal);
     const res = worker
-      ? await worker.recognize(fallbackStrip.blob, {}, OCR_OUTPUT_OPTIONS)
-      : await (await getOcrScheduler()).addJob('recognize', fallbackStrip.blob, {}, OCR_OUTPUT_OPTIONS);
+      ? await raceWithAbort(worker.recognize(fallbackStrip.blob, {}, OCR_OUTPUT_OPTIONS), signal)
+      : await raceWithAbort(
+          (await raceWithAbort(getOcrScheduler(), signal)).addJob(
+            'recognize',
+            fallbackStrip.blob,
+            {},
+            OCR_OUTPUT_OPTIONS
+          ),
+          signal
+        );
+    throwIfAborted(signal);
     const { lines, fullText } = parseStripTsvsToLines([
       { xOffset: 0, yOffset: 0, tsv: res.data.tsv || '' },
     ]);
@@ -791,19 +840,27 @@ async function recognizePreparedImage(
     }
 
     if (strips.length === 1 && !schedulerReady) {
-      const worker = await getPrimaryWorker();
+      const worker = await raceWithAbort(getPrimaryWorker(), signal);
       void getOcrScheduler().catch(() => {});
-      const res = await worker.recognize(strips[0].blob, {}, OCR_OUTPUT_OPTIONS);
+      const res = await raceWithAbort(
+        worker.recognize(strips[0].blob, {}, OCR_OUTPUT_OPTIONS),
+        signal
+      );
+      throwIfAborted(signal);
       const { lines, fullText } = parseStripTsvsToLines([
         { xOffset: strips[0].xOffset, yOffset: strips[0].yOffset, tsv: res.data.tsv || '' },
       ]);
       return parseSu53Lines(lines, fullText);
     }
 
-    const scheduler = await getOcrScheduler();
-    const results = await Promise.all(
-      strips.map((st) => scheduler.addJob('recognize', st.blob, {}, OCR_OUTPUT_OPTIONS))
+    const scheduler = await raceWithAbort(getOcrScheduler(), signal);
+    const results = await raceWithAbort(
+      Promise.all(
+        strips.map((st) => scheduler.addJob('recognize', st.blob, {}, OCR_OUTPUT_OPTIONS))
+      ),
+      signal
     );
+    throwIfAborted(signal);
     const { lines, fullText } = parseStripTsvsToLines(
       results.map((res, idx) => ({
         xOffset: strips[idx].xOffset,
@@ -855,16 +912,23 @@ async function recognizePreparedImage(
   if (!schedulerReady) {
     // Executa Faixa 0 imediatamente no worker primário enquanto o restante do pool aquece em paralelo
     const schedulerWarmup = getOcrScheduler().catch(() => null);
-    const primary = await getPrimaryWorker();
-    const s0Res = await primary.recognize(s0Strip.blob, {}, OCR_OUTPUT_OPTIONS);
+    const primary = await raceWithAbort(getPrimaryWorker(), signal);
+    const s0Res = await raceWithAbort(
+      primary.recognize(s0Strip.blob, {}, OCR_OUTPUT_OPTIONS),
+      signal
+    );
     s0Tsv = s0Res.data.tsv || '';
-    await schedulerWarmup;
+    await raceWithAbort(schedulerWarmup, signal);
   } else {
-    const scheduler = await getOcrScheduler();
-    const s0Res = await scheduler.addJob('recognize', s0Strip.blob, {}, OCR_OUTPUT_OPTIONS);
+    const scheduler = await raceWithAbort(getOcrScheduler(), signal);
+    const s0Res = await raceWithAbort(
+      scheduler.addJob('recognize', s0Strip.blob, {}, OCR_OUTPUT_OPTIONS),
+      signal
+    );
     s0Tsv = s0Res.data.tsv || '';
   }
 
+  throwIfAborted(signal);
   const s0Parsed = parseStripTsvsToLines([
     { xOffset: s0Strip.xOffset, yOffset: s0Strip.yOffset, tsv: s0Tsv },
   ]);
@@ -882,11 +946,15 @@ async function recognizePreparedImage(
     return parseSu53Lines(s0Parsed.lines, s0Parsed.fullText);
   }
 
-  const scheduler = await getOcrScheduler();
-  const tailResults = await Promise.all(
-    tailStrips.map((st) => scheduler.addJob('recognize', st.blob, {}, OCR_OUTPUT_OPTIONS))
+  const scheduler = await raceWithAbort(getOcrScheduler(), signal);
+  const tailResults = await raceWithAbort(
+    Promise.all(
+      tailStrips.map((st) => scheduler.addJob('recognize', st.blob, {}, OCR_OUTPUT_OPTIONS))
+    ),
+    signal
   );
 
+  throwIfAborted(signal);
   const { lines, fullText } = parseStripTsvsToLines([
     { xOffset: s0Strip.xOffset, yOffset: s0Strip.yOffset, tsv: s0Tsv },
     ...tailResults.map((res, idx) => ({
@@ -919,8 +987,10 @@ async function prepareImageFileGray(imageFile: LoadedFile): Promise<PreparedOcrI
  * evitando compressão PNG, decodificação de imagem e re-escalonamento duplicado.
  */
 export async function extractSU53FromRgbaFrame(
-  frame: OcrRgbaFrame
+  frame: OcrRgbaFrame,
+  signal?: AbortSignal
 ): Promise<OcrSU53Extraction> {
+  throwIfAborted(signal);
   const poolSize = getOcrPoolSize();
   const desiredTailStrips =
     frame.height >= 1600
@@ -934,13 +1004,27 @@ export async function extractSU53FromRgbaFrame(
     frame.sourceScale ?? 1.5
   );
 
-  return recognizePreparedImage(prep, desiredTailStrips);
+  return recognizePreparedImage(prep, desiredTailStrips, signal);
+}
+
+export async function extractSU53DataFromSingleImage(
+  imageFile: LoadedFile,
+  signal?: AbortSignal
+): Promise<OcrSU53Extraction> {
+  throwIfAborted(signal);
+  const poolSize = getOcrPoolSize();
+  const warmupPromise = schedulerReady ? null : getPrimaryWorker().catch(() => null);
+  const prep = await raceWithAbort(prepareImageFileGray(imageFile), signal);
+  if (warmupPromise) await raceWithAbort(warmupPromise, signal);
+  return recognizePreparedImage(prep, poolSize, signal);
 }
 
 export async function extractSU53DataFromImages(
-  imageFiles: LoadedFile[]
+  imageFiles: LoadedFile[],
+  signal?: AbortSignal
 ): Promise<OcrSU53Extraction[]> {
   if (imageFiles.length === 0) return [];
+  throwIfAborted(signal);
 
   const poolSize = getOcrPoolSize();
   const tailStripsPerImage =
@@ -949,12 +1033,13 @@ export async function extractSU53DataFromImages(
       : Math.max(2, Math.ceil(poolSize / imageFiles.length));
 
   const warmupPromise = schedulerReady ? null : getPrimaryWorker().catch(() => null);
-  const preparedImages = await Promise.all(
-    imageFiles.map((file) => prepareImageFileGray(file))
+  const preparedImages = await raceWithAbort(
+    Promise.all(imageFiles.map((file) => prepareImageFileGray(file))),
+    signal
   );
-  if (warmupPromise) await warmupPromise;
+  if (warmupPromise) await raceWithAbort(warmupPromise, signal);
 
   return Promise.all(
-    preparedImages.map((prep) => recognizePreparedImage(prep, tailStripsPerImage))
+    preparedImages.map((prep) => recognizePreparedImage(prep, tailStripsPerImage, signal))
   );
 }
