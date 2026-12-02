@@ -33,8 +33,10 @@ const Su53GuideModal = lazy(() =>
 );
 import {
   buildCriticalSet,
+  createSafeUserValuesMap,
   extractSU53FromBatch,
   filterExtractedObjects,
+  isSafeObjectKey,
   parsePlainSU53OutputToObjects,
   projectObjectsForUser,
   reapplyCriticalRules,
@@ -53,9 +55,20 @@ const VALID_IMAGE_MIME_TYPES = new Set([
 ]);
 const VALID_PDF_EXTS = ['.pdf'];
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
+const MAX_BATCH_FILES = 100;
+const MAX_TOTAL_QUEUE_BYTES = 150 * 1024 * 1024;
 const HISTORY_STORAGE_KEY = 'sap_su53_local_sessions_v1';
 const THEME_STORAGE_KEY = 'sap_su53_theme_v1';
 const MAX_SAVED_SESSIONS = 8;
+
+function sanitizeDownloadFilenamePart(raw: string): string {
+  return raw
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .trim()
+    .slice(0, 80);
+}
 
 type ThemeMode = 'light' | 'dark';
 
@@ -109,6 +122,36 @@ function inferImageMimeType(file: File): string {
   return 'image/jpeg';
 }
 
+function isValidExtractedField(entry: unknown): entry is ExtractedField {
+  if (!entry || typeof entry !== 'object') return false;
+  const field = entry as Partial<ExtractedField>;
+  if (
+    typeof field.name !== 'string' ||
+    !Array.isArray(field.values) ||
+    !field.values.every((v) => typeof v === 'string')
+  ) {
+    return false;
+  }
+  if (field.valuesByUser !== undefined) {
+    if (!field.valuesByUser || typeof field.valuesByUser !== 'object') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidExtractedObject(entry: unknown): entry is ExtractedObject {
+  if (!entry || typeof entry !== 'object') return false;
+  const obj = entry as Partial<ExtractedObject>;
+  return (
+    typeof obj.name === 'string' &&
+    Array.isArray(obj.fields) &&
+    obj.fields.every(isValidExtractedField) &&
+    Array.isArray(obj.users) &&
+    obj.users.every((u) => typeof u === 'string')
+  );
+}
+
 function isValidSavedSession(entry: unknown): entry is SavedExtractionSession {
   if (!entry || typeof entry !== 'object') return false;
   const candidate = entry as Partial<SavedExtractionSession>;
@@ -116,18 +159,49 @@ function isValidSavedSession(entry: unknown): entry is SavedExtractionSession {
     typeof candidate.id !== 'string' ||
     typeof candidate.createdAt !== 'string' ||
     !Array.isArray(candidate.fileNames) ||
+    !candidate.fileNames.every((f) => typeof f === 'string') ||
     !candidate.result ||
     typeof candidate.result !== 'object'
   ) {
     return false;
   }
   const res = candidate.result as Partial<BatchExtractionResult>;
+  if (
+    !Array.isArray(res.objects) ||
+    !res.objects.every(isValidExtractedObject) ||
+    !Array.isArray(res.detectedCriticals) ||
+    !res.detectedCriticals.every((c) => typeof c === 'string') ||
+    !res.metadata ||
+    typeof res.metadata !== 'object'
+  ) {
+    return false;
+  }
+  const meta = res.metadata;
   return (
-    Array.isArray(res.objects) &&
-    Array.isArray(res.detectedCriticals) &&
-    !!res.metadata &&
-    typeof res.metadata === 'object'
+    typeof meta.user === 'string' &&
+    Array.isArray(meta.users) &&
+    meta.users.every((u) => typeof u === 'string') &&
+    typeof meta.sys === 'string' &&
+    typeof meta.rowLabel === 'string'
   );
+}
+
+function sanitizeSavedSession(session: SavedExtractionSession): SavedExtractionSession {
+  return {
+    ...session,
+    result: {
+      ...session.result,
+      objects: session.result.objects.map((obj) => ({
+        ...obj,
+        fields: obj.fields.map((f) => ({
+          ...f,
+          valuesByUser: f.valuesByUser
+            ? createSafeUserValuesMap(f.valuesByUser)
+            : undefined,
+        })),
+      })),
+    },
+  };
 }
 
 function loadSavedSessions(): SavedExtractionSession[] {
@@ -136,7 +210,10 @@ function loadSavedSessions(): SavedExtractionSession[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isValidSavedSession).slice(0, MAX_SAVED_SESSIONS);
+    return parsed
+      .filter(isValidSavedSession)
+      .slice(0, MAX_SAVED_SESSIONS)
+      .map(sanitizeSavedSession);
   } catch {
     return [];
   }
@@ -264,6 +341,9 @@ export default function App() {
       let validCount = 0;
       let invalidCount = 0;
       let oversizedCount = 0;
+      let quotaExceededCount = 0;
+      let runningCount = loadedFiles.length;
+      let runningBytes = loadedFiles.reduce((acc, f) => acc + f.size, 0);
 
       files.forEach((file) => {
         const kind = detectFileKind(file);
@@ -275,7 +355,16 @@ export default function App() {
           oversizedCount++;
           return;
         }
+        if (
+          runningCount >= MAX_BATCH_FILES ||
+          runningBytes + file.size > MAX_TOTAL_QUEUE_BYTES
+        ) {
+          quotaExceededCount++;
+          return;
+        }
 
+        runningCount++;
+        runningBytes += file.size;
         validCount++;
         const reader = new FileReader();
 
@@ -342,22 +431,29 @@ export default function App() {
         }
       });
 
-      if (oversizedCount > 0 && validCount === 0 && invalidCount === 0) {
+      if (quotaExceededCount > 0 && validCount === 0) {
+        showToast(
+          `Limite da fila atingido (máximo de ${MAX_BATCH_FILES} arquivos ou 150 MB no lote).`,
+          'error'
+        );
+      } else if (oversizedCount > 0 && validCount === 0 && invalidCount === 0) {
         showToast('Arquivo excede o limite de 25 MB por item para processamento local.', 'error');
       } else if (invalidCount > 0 && validCount === 0) {
         showToast(
           'Por favor, selecione arquivos HTML (.HTML/.HTM), PDF (.PDF) ou imagens (.PNG, .JPG, .WEBP).',
           'error'
         );
-      } else if (invalidCount > 0 || oversizedCount > 0) {
+      } else if (invalidCount > 0 || oversizedCount > 0 || quotaExceededCount > 0) {
         showToast(
-          `${validCount} arquivo(s) adicionado(s). ${invalidCount + oversizedCount} arquivo(s) ignorado(s) por formato inválido ou tamanho acima de 25 MB.`
+          `${validCount} arquivo(s) adicionado(s). ${
+            invalidCount + oversizedCount + quotaExceededCount
+          } arquivo(s) ignorado(s) por formato inválido ou limite de tamanho/lote.`
         );
       } else if (validCount > 0) {
         showToast(`${validCount} arquivo(s) adicionado(s) à fila.`);
       }
     },
-    [showToast, upsertQueueFile]
+    [loadedFiles, showToast, upsertQueueFile]
   );
 
   // Permite colar capturas de tela (Ctrl+V) diretamente na janela
@@ -524,11 +620,10 @@ export default function App() {
             } else {
               existing.values = Array.from(new Set([...existing.values, ...f.values]));
               if (existing.valuesByUser || f.valuesByUser) {
-                const combinedByUser: Record<string, string[]> = {
-                  ...(existing.valuesByUser || {}),
-                };
+                const combinedByUser = createSafeUserValuesMap(existing.valuesByUser);
                 if (f.valuesByUser) {
                   for (const [u, vals] of Object.entries(f.valuesByUser)) {
+                    if (!isSafeObjectKey(u)) continue;
                     combinedByUser[u] = Array.from(
                       new Set([...(combinedByUser[u] || []), ...vals])
                     );
@@ -591,10 +686,13 @@ export default function App() {
         const nextObjects = prev.objects.map((obj) => {
           if (obj.name !== objectName) return obj;
           const updatedFields = obj.fields.map((f) => {
-            const nextByUser: Record<string, string[]> = {};
+            const nextByUser = createSafeUserValuesMap();
             cleanedUsers.forEach((u) => {
+              if (!isSafeObjectKey(u)) return;
               nextByUser[u] =
-                f.valuesByUser && Array.isArray(f.valuesByUser[u])
+                f.valuesByUser &&
+                Object.prototype.hasOwnProperty.call(f.valuesByUser, u) &&
+                Array.isArray(f.valuesByUser[u])
                   ? f.valuesByUser[u]
                   : [...f.values];
             });
@@ -675,11 +773,9 @@ export default function App() {
             fields: obj.fields.map((f) => {
               if (f.name !== fieldName) return f;
 
-              if (selectedUser !== 'ALL' && f.valuesByUser) {
-                const nextByUser = {
-                  ...f.valuesByUser,
-                  [selectedUser]: newValues,
-                };
+              if (selectedUser !== 'ALL' && f.valuesByUser && isSafeObjectKey(selectedUser)) {
+                const nextByUser = createSafeUserValuesMap(f.valuesByUser);
+                nextByUser[selectedUser] = newValues;
                 const unionValues = Array.from(
                   new Set(Object.values(nextByUser).flat())
                 );
@@ -691,11 +787,14 @@ export default function App() {
               }
 
               // Atualização global: sincroniza valuesByUser para manter consistência ao filtrar
-              const nextByUser: Record<string, string[]> | undefined = f.valuesByUser
-                ? Object.fromEntries(
-                    Object.keys(f.valuesByUser).map((u) => [u, newValues])
-                  )
-                : undefined;
+              let nextByUser: Record<string, string[]> | undefined;
+              if (f.valuesByUser) {
+                nextByUser = createSafeUserValuesMap();
+                for (const u of Object.keys(f.valuesByUser)) {
+                  if (!isSafeObjectKey(u)) continue;
+                  nextByUser[u] = newValues;
+                }
+              }
 
               return {
                 ...f,
@@ -799,8 +898,10 @@ export default function App() {
               parsedByName.delete(obj.name);
               const fieldsMap = new Map<string, ExtractedField>();
               obj.fields.forEach((f) => {
-                const restByUser = f.valuesByUser ? { ...f.valuesByUser } : {};
-                delete restByUser[scopedUser];
+                const restByUser = createSafeUserValuesMap(f.valuesByUser);
+                if (isSafeObjectKey(scopedUser)) {
+                  delete restByUser[scopedUser];
+                }
                 fieldsMap.set(f.name, {
                   ...f,
                   valuesByUser: restByUser,
@@ -809,11 +910,9 @@ export default function App() {
               });
               editedForUser.fields.forEach((ef) => {
                 const existing = fieldsMap.get(ef.name);
-                if (existing) {
-                  const nextByUser = {
-                    ...(existing.valuesByUser || {}),
-                    [scopedUser]: ef.values,
-                  };
+                if (existing && isSafeObjectKey(scopedUser)) {
+                  const nextByUser = createSafeUserValuesMap(existing.valuesByUser);
+                  nextByUser[scopedUser] = ef.values;
                   fieldsMap.set(ef.name, {
                     ...existing,
                     valuesByUser: nextByUser,
@@ -880,10 +979,17 @@ export default function App() {
   const handleDownload = useCallback(
     (plainText: string) => {
       if (!plainText) return;
-      const userSuffix = selectedUser !== 'ALL' ? `_${selectedUser}` : '';
+      const userSuffix =
+        selectedUser !== 'ALL'
+          ? `_${sanitizeDownloadFilenamePart(selectedUser)}`
+          : '';
+      const safeBaseName =
+        loadedFiles.length === 1
+          ? sanitizeDownloadFilenamePart(loadedFiles[0].name) || 'su53'
+          : '';
       const downloadName =
         loadedFiles.length === 1
-          ? `${loadedFiles[0].name.replace(/\.[^/.]+$/, '')}${userSuffix}_extraido.txt`
+          ? `${safeBaseName}${userSuffix}_extraido.txt`
           : loadedFiles.length > 1
           ? `su53_lote_${loadedFiles.length}_arquivos${userSuffix}.txt`
           : `log_su53_consolidado${userSuffix}.txt`;
@@ -906,10 +1012,17 @@ export default function App() {
     async (filteredObjects: ExtractedObject[]) => {
       if (!extractionResult || filteredObjects.length === 0) return;
 
-      const userSuffix = selectedUser !== 'ALL' ? `_${selectedUser}` : '';
+      const userSuffix =
+        selectedUser !== 'ALL'
+          ? `_${sanitizeDownloadFilenamePart(selectedUser)}`
+          : '';
+      const safeBaseName =
+        loadedFiles.length === 1
+          ? sanitizeDownloadFilenamePart(loadedFiles[0].name) || 'su53'
+          : '';
       const downloadName =
         loadedFiles.length === 1
-          ? `${loadedFiles[0].name.replace(/\.[^/.]+$/, '')}${userSuffix}_extraido.xlsx`
+          ? `${safeBaseName}${userSuffix}_extraido.xlsx`
           : loadedFiles.length > 1
           ? `su53_lote_${loadedFiles.length}_arquivos${userSuffix}.xlsx`
           : `log_su53_consolidado${userSuffix}.xlsx`;

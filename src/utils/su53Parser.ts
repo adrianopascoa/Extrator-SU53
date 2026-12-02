@@ -15,6 +15,25 @@ import {
 export const CRITICAL_ITEMS = new Set<string>(DEFAULT_CRITICAL_ITEMS);
 export const UNIDENTIFIED_USER = 'Não identificado';
 
+export function isSafeObjectKey(key: string): boolean {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+export function createSafeUserValuesMap(
+  source?: Record<string, string[]> | null
+): Record<string, string[]> {
+  const safeMap = Object.create(null) as Record<string, string[]>;
+  if (!source || typeof source !== 'object') return safeMap;
+  for (const key of Object.keys(source)) {
+    if (!isSafeObjectKey(key)) continue;
+    const vals = source[key];
+    if (Array.isArray(vals)) {
+      safeMap[key] = vals.filter((v): v is string => typeof v === 'string');
+    }
+  }
+  return safeMap;
+}
+
 export function buildCriticalSet(customList?: string[]): Set<string> {
   if (!customList) return CRITICAL_ITEMS;
   return new Set(customList.map((item) => item.trim().toUpperCase()).filter(Boolean));
@@ -162,6 +181,63 @@ function extractUserFromBlockContext(rawText: string): string | undefined {
   return undefined;
 }
 
+const HTML_BLOCK_BREAK_TAGS = new Set([
+  'BR',
+  'TR',
+  'P',
+  'DIV',
+  'LI',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'DT',
+  'DD',
+  'TABLE',
+  'SECTION',
+]);
+
+const HTML_SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+
+function collectDomTextChunks(node: Node, out: string[]): void {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const txt = (node.textContent || '').replace(/\u00a0/g, ' ');
+    if (txt) out.push(txt);
+    return;
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+  const el = node as Element;
+  const tag = el.tagName.toUpperCase();
+  if (HTML_SKIP_TAGS.has(tag)) return;
+
+  if (tag === 'BR') {
+    out.push('\n');
+    return;
+  }
+
+  for (let child = el.firstChild; child; child = child.nextSibling) {
+    collectDomTextChunks(child, out);
+  }
+
+  if (HTML_BLOCK_BREAK_TAGS.has(tag)) {
+    out.push('\n');
+  } else if (
+    tag === 'TD' ||
+    tag === 'TH' ||
+    tag === 'SPAN' ||
+    tag === 'FONT' ||
+    tag === 'B' ||
+    tag === 'STRONG' ||
+    tag === 'NOBR' ||
+    tag === 'LABEL'
+  ) {
+    out.push(' ');
+  }
+}
+
 function extractSpacedTextFromHtml(doc: Document): string {
   if (!doc.body) return '';
   const blocks: string[] = [];
@@ -175,15 +251,13 @@ function extractSpacedTextFromHtml(doc: Document): string {
       if (line) blocks.push(line);
     }
   }
-  const clone = doc.body.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('script, style').forEach((el) => el.remove());
-  const rawHtmlText = (clone.innerHTML || '')
-    .replace(/<(br|\/tr|\/p|\/div|\/li|\/h[1-6]|\/dt|\/dd)\b[^>]*>/gi, '\n')
-    .replace(/<\/(td|th|span|font|b|strong|nobr|label)>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;|&#160;/gi, ' ')
-    .replace(/[ \t]+/g, ' ');
-  return `${blocks.join('\n')}\n${rawHtmlText}`;
+  const chunks: string[] = [];
+  collectDomTextChunks(doc.body, chunks);
+  const domText = chunks
+    .join('')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n');
+  return `${blocks.join('\n')}\n${domText}`;
 }
 
 function parseHTMLFilesIntoMaps(
@@ -537,12 +611,9 @@ export async function extractSU53FromBatch(
           }
         });
 
-        const valuesByUser: Record<string, string[]> = Object.create(null) as Record<
-          string,
-          string[]
-        >;
+        const valuesByUser = createSafeUserValuesMap();
         for (const [u, uSet] of fieldAcc.valuesByUser.entries()) {
-          if (u === '__proto__' || u === 'constructor' || u === 'prototype') continue;
+          if (!isSafeObjectKey(u)) continue;
           valuesByUser[u] = Array.from(uSet);
         }
 
@@ -820,15 +891,15 @@ export function parsePlainSU53OutputToObjects(
 
         const prevField = prevObj?.fields.find((f) => f.name === fieldName);
         let valuesByUser: Record<string, string[]> | undefined;
-        if (defaultUser && defaultUser !== 'ALL') {
-          valuesByUser = {
-            ...(prevField?.valuesByUser || {}),
-            [defaultUser]: values,
-          };
+        if (defaultUser && defaultUser !== 'ALL' && isSafeObjectKey(defaultUser)) {
+          valuesByUser = createSafeUserValuesMap(prevField?.valuesByUser);
+          valuesByUser[defaultUser] = values;
         } else if (prevField?.valuesByUser) {
-          valuesByUser = Object.fromEntries(
-            Object.keys(prevField.valuesByUser).map((u) => [u, values])
-          );
+          valuesByUser = createSafeUserValuesMap();
+          for (const u of Object.keys(prevField.valuesByUser)) {
+            if (!isSafeObjectKey(u)) continue;
+            valuesByUser[u] = values;
+          }
         }
 
         return {

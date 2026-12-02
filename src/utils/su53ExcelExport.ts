@@ -2,6 +2,13 @@ import * as XLSX from 'xlsx';
 import { BatchExtractionMetadata, ExtractedObject } from '../types/su53';
 import { buildCriticalSet, isCriticalToken } from './su53Parser';
 
+const FORMULA_PREFIX_REGEX = /^[=+\-@\t\r]/;
+
+function sanitizeSpreadsheetCell(value: string): string {
+  if (!value) return value;
+  return FORMULA_PREFIX_REGEX.test(value) ? `'${value}` : value;
+}
+
 export function buildAndDownloadSU53Excel(
   filteredObjects: ExtractedObject[],
   metadata: BatchExtractionMetadata,
@@ -28,13 +35,13 @@ export function buildAndDownloadSU53Excel(
 
     if (obj.fields.length === 0) {
       consolidatedRows.push({
-        Objeto: obj.name,
+        Objeto: sanitizeSpreadsheetCell(obj.name),
         Campo: '(sem campos)',
         'Valores Consolidados': '(vazio)',
         'Qtd. Valores': 0,
         Classificação: obj.isCriticalName ? 'Crítico' : 'Padrão',
-        'Usuário(s)': rowUserLabel,
-        'Sistema / Mandante': metadata.sys,
+        'Usuário(s)': sanitizeSpreadsheetCell(rowUserLabel),
+        'Sistema / Mandante': sanitizeSpreadsheetCell(metadata.sys),
       });
       return;
     }
@@ -46,14 +53,15 @@ export function buildAndDownloadSU53Excel(
       const rowCritical = obj.isCriticalName || hasCriticalValue;
 
       consolidatedRows.push({
-        Objeto: obj.name,
-        Campo: field.name,
-        'Valores Consolidados':
-          field.values.length > 0 ? field.values.join(', ') : '(vazio)',
+        Objeto: sanitizeSpreadsheetCell(obj.name),
+        Campo: sanitizeSpreadsheetCell(field.name),
+        'Valores Consolidados': sanitizeSpreadsheetCell(
+          field.values.length > 0 ? field.values.join(', ') : '(vazio)'
+        ),
         'Qtd. Valores': field.values.length,
         Classificação: rowCritical ? 'Crítico' : 'Padrão',
-        'Usuário(s)': rowUserLabel,
-        'Sistema / Mandante': metadata.sys,
+        'Usuário(s)': sanitizeSpreadsheetCell(rowUserLabel),
+        'Sistema / Mandante': sanitizeSpreadsheetCell(metadata.sys),
       });
     });
   });
@@ -106,11 +114,13 @@ export function buildAndDownloadSU53Excel(
             isCriticalToken(v, criticalSet)
           );
           perUserRows.push({
-            Usuário: user,
-            'Sistema / Mandante': metadata.sys,
-            Objeto: obj.name,
-            Campo: field.name,
-            Valores: userValues.length > 0 ? userValues.join(', ') : '(vazio)',
+            Usuário: sanitizeSpreadsheetCell(user),
+            'Sistema / Mandante': sanitizeSpreadsheetCell(metadata.sys),
+            Objeto: sanitizeSpreadsheetCell(obj.name),
+            Campo: sanitizeSpreadsheetCell(field.name),
+            Valores: sanitizeSpreadsheetCell(
+              userValues.length > 0 ? userValues.join(', ') : '(vazio)'
+            ),
             'Qtd. Valores': userValues.length,
             Classificação:
               obj.isCriticalName || hasCritVal ? 'Crítico' : 'Padrão',
@@ -141,17 +151,20 @@ export function buildAndDownloadSU53Excel(
   const summaryRows = [
     {
       Métrica: 'Usuário(s) Exportado(s)',
-      Valor: selectedUser !== 'ALL' ? selectedUser : metadata.user,
+      Valor: sanitizeSpreadsheetCell(
+        selectedUser !== 'ALL' ? selectedUser : metadata.user
+      ),
     },
-    { Métrica: 'Sistema / Mandante', Valor: metadata.sys },
+    { Métrica: 'Sistema / Mandante', Valor: sanitizeSpreadsheetCell(metadata.sys) },
     { Métrica: 'Arquivos Processados', Valor: metadata.fileCount },
     { Métrica: 'Linhas Analisadas', Valor: metadata.rowCount },
     { Métrica: 'Objetos Únicos (Total)', Valor: metadata.objectCount },
     { Métrica: 'Objetos Exportados', Valor: filteredObjects.length },
     {
       Métrica: 'Itens Críticos Detectados',
-      Valor:
-        detectedCriticals.length > 0 ? detectedCriticals.join(', ') : 'Nenhum',
+      Valor: sanitizeSpreadsheetCell(
+        detectedCriticals.length > 0 ? detectedCriticals.join(', ') : 'Nenhum'
+      ),
     },
     {
       Métrica: 'Exportado em',

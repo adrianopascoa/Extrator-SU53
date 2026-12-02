@@ -143,13 +143,19 @@ export function computeTargetOcrScale(origW: number, origH: number): number {
   const maxDimW = 3400;
   const maxDimH = 2600;
 
+  if (origW <= 0 || origH <= 0) return 1;
+
   let scale = origW > 2300 ? 1.35 : origW > 1800 ? 1.5 : origW > 1300 ? 1.75 : 2.0;
   if (origW * scale > maxDimW) scale = maxDimW / origW;
   if (origH * scale > maxDimH) scale = Math.min(scale, maxDimH / origH);
   if (origW * origH * scale * scale > maxPixels) {
     scale = Math.sqrt(maxPixels / (origW * origH));
   }
-  return Math.max(1, scale);
+
+  // Só garante scale >= 1 se a imagem original couber nos limites máximos; caso contrário, reduz para evitar exaustão de memória
+  const fitsWithinCaps =
+    origW <= maxDimW && origH <= maxDimH && origW * origH <= maxPixels;
+  return fitsWithinCaps ? Math.max(1, scale) : Math.max(0.05, scale);
 }
 
 function loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -600,9 +606,20 @@ function detectTailCropLeftX(
 }
 
 function prepareImageElementToGray(img: HTMLImageElement): PreparedOcrImage {
+  if (
+    !Number.isFinite(img.width) ||
+    !Number.isFinite(img.height) ||
+    img.width <= 0 ||
+    img.height <= 0 ||
+    img.width > 32768 ||
+    img.height > 32768
+  ) {
+    throw new Error('As dimensões da imagem excedem os limites suportados para processamento local.');
+  }
+
   const scale = computeTargetOcrScale(img.width, img.height);
-  const w = Math.max(1, Math.round(img.width * scale));
-  const h = Math.max(1, Math.round(img.height * scale));
+  const w = Math.max(1, Math.min(3400, Math.round(img.width * scale)));
+  const h = Math.max(1, Math.min(2600, Math.round(img.height * scale)));
 
   const canvas = document.createElement('canvas');
   canvas.width = w;

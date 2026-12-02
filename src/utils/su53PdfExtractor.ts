@@ -473,12 +473,11 @@ async function processSinglePdfDocument(pdfFile: LoadedFile): Promise<OcrSU53Ext
         }
 
         const baseViewport = page.getViewport({ scale: 1 });
-        let scale = Math.min(2.2, Math.max(1.5, 1900 / Math.max(1, baseViewport.width)));
-        if (baseViewport.width * scale > 2800) scale = 2800 / baseViewport.width;
-        if (baseViewport.height * scale > 2400) {
-          scale = Math.min(scale, 2400 / baseViewport.height);
-        }
-        scale = Math.max(1, scale);
+        const safeW = Math.max(1, baseViewport.width);
+        const safeH = Math.max(1, baseViewport.height);
+        const maxScaleByBounds = Math.min(2800 / safeW, 2400 / safeH);
+        let scale = Math.min(2.2, Math.max(1.5, 1900 / safeW), maxScaleByBounds);
+        scale = Math.max(0.1, scale);
 
         const renderViewport = page.getViewport({ scale });
         const canvas = document.createElement('canvas');
