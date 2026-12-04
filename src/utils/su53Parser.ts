@@ -880,10 +880,14 @@ export function projectObjectsForUser(
 export function filterExtractedObjects(
   objects: ExtractedObject[],
   filterQuery: string,
-  restrictToCritical: boolean
+  restrictToCritical: boolean,
+  selectedObjects: string[] = []
 ): ExtractedObject[] {
   const query = filterQuery.trim().toUpperCase();
+  const selectedSet =
+    selectedObjects.length > 0 ? new Set(selectedObjects) : null;
   return objects.filter((obj) => {
+    if (selectedSet && !selectedSet.has(obj.name)) return false;
     if (restrictToCritical && !obj.hasCriticalContent) return false;
     if (!query) return true;
     if (obj.name.includes(query)) return true;

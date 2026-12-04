@@ -184,6 +184,7 @@ export default function App() {
   const extractionResult = resultState.current;
   const hasManualEdits = resultState.past.length > 0;
   const [selectedUser, setSelectedUser] = useState<string>('ALL');
+  const [selectedObjects, setSelectedObjects] = useState<string[]>([]);
   const [filterQuery, setFilterQuery] = useState('');
   const [onlyCritical, setOnlyCritical] = useState(false);
   const [viewMode, setViewMode] = useState<OutputViewMode>('console');
@@ -462,6 +463,7 @@ export default function App() {
     setLoadedFiles([]);
     setResultState({ current: null, past: [] });
     setSelectedUser('ALL');
+    setSelectedObjects([]);
     setFilterQuery('');
     setOnlyCritical(false);
     setActiveNav('importacao');
@@ -501,6 +503,7 @@ export default function App() {
         });
         setResultState({ current: result, past: [] });
         setSelectedUser('ALL');
+        setSelectedObjects([]);
         setFilterQuery('');
         setOnlyCritical(false);
         setActiveNav('log-consolidado');
@@ -656,6 +659,11 @@ export default function App() {
         };
       });
 
+      setSelectedObjects((prev) =>
+        prev.includes(oldName)
+          ? Array.from(new Set(prev.map((name) => (name === oldName ? cleanedNew : name))))
+          : prev
+      );
       showToast(`Objeto atualizado para ${cleanedNew}.`);
     },
     [criticalItems, showToast]
@@ -892,6 +900,7 @@ export default function App() {
         };
       });
 
+      setSelectedObjects((prev) => prev.filter((name) => name !== objectName));
       showToast(`Objeto ${objectName} removido da revisão.`);
     },
     [criticalItems, showToast]
@@ -923,7 +932,10 @@ export default function App() {
         );
 
         const isFullUnfiltered =
-          scopedUser === 'ALL' && !filterQuery.trim() && !onlyCritical;
+          scopedUser === 'ALL' &&
+          !filterQuery.trim() &&
+          !onlyCritical &&
+          selectedObjects.length === 0;
 
         let nextObjects: ExtractedObject[];
         if (isFullUnfiltered) {
@@ -937,7 +949,8 @@ export default function App() {
           const visibleBeforeEdit = filterExtractedObjects(
             userScoped,
             filterQuery,
-            onlyCritical
+            onlyCritical,
+            selectedObjects
           );
           const visibleNames = new Set(visibleBeforeEdit.map((o) => o.name));
           const parsedByName = new Map(parsedObjects.map((o) => [o.name, o]));
@@ -1022,7 +1035,7 @@ export default function App() {
 
       showToast('Texto do console atualizado.');
     },
-    [criticalItems, filterQuery, onlyCritical, showToast]
+    [criticalItems, filterQuery, onlyCritical, selectedObjects, showToast]
   );
 
   const handleCopy = useCallback(
@@ -1135,6 +1148,7 @@ export default function App() {
         past: [],
       });
       setSelectedUser('ALL');
+      setSelectedObjects([]);
       setFilterQuery('');
       setOnlyCritical(false);
       setIsHistoryOpen(false);
@@ -1336,12 +1350,14 @@ export default function App() {
             result={extractionResult}
             criticalItems={criticalItems}
             selectedUser={selectedUser}
+            selectedObjects={selectedObjects}
             filterQuery={filterQuery}
             onlyCritical={onlyCritical}
             viewMode={viewMode}
             hasManualEdits={hasManualEdits}
             undoCount={resultState.past.length}
             onSelectedUserChange={setSelectedUser}
+            onSelectedObjectsChange={setSelectedObjects}
             onFilterQueryChange={setFilterQuery}
             onToggleOnlyCritical={() => setOnlyCritical((prev) => !prev)}
             onViewModeChange={setViewMode}

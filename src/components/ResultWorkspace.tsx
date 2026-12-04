@@ -52,12 +52,14 @@ interface ResultWorkspaceProps {
   result: BatchExtractionResult | null;
   criticalItems: string[];
   selectedUser: string;
+  selectedObjects: string[];
   filterQuery: string;
   onlyCritical: boolean;
   viewMode: OutputViewMode;
   hasManualEdits: boolean;
   undoCount: number;
   onSelectedUserChange: (user: string) => void;
+  onSelectedObjectsChange: (objects: string[]) => void;
   onFilterQueryChange: (val: string) => void;
   onToggleOnlyCritical: () => void;
   onViewModeChange: (mode: OutputViewMode) => void;
@@ -515,12 +517,14 @@ export function ResultWorkspace({
   result,
   criticalItems,
   selectedUser,
+  selectedObjects,
   filterQuery,
   onlyCritical,
   viewMode,
   hasManualEdits,
   undoCount,
   onSelectedUserChange,
+  onSelectedObjectsChange,
   onFilterQueryChange,
   onToggleOnlyCritical,
   onViewModeChange,
@@ -643,9 +647,30 @@ export function ResultWorkspace({
     [result, effectiveSelectedUser, criticalSet]
   );
 
+  const userScopedObjectNames = useMemo(
+    () => new Set(userScopedObjects.map((o) => o.name)),
+    [userScopedObjects]
+  );
+
+  const effectiveSelectedObjects = useMemo(
+    () => selectedObjects.filter((name) => userScopedObjectNames.has(name)),
+    [selectedObjects, userScopedObjectNames]
+  );
+
+  const effectiveSelectedSet = useMemo(
+    () => new Set(effectiveSelectedObjects),
+    [effectiveSelectedObjects]
+  );
+
   const filteredObjects = useMemo(
-    () => filterExtractedObjects(userScopedObjects, deferredFilterQuery, onlyCritical),
-    [userScopedObjects, deferredFilterQuery, onlyCritical]
+    () =>
+      filterExtractedObjects(
+        userScopedObjects,
+        deferredFilterQuery,
+        onlyCritical,
+        effectiveSelectedObjects
+      ),
+    [userScopedObjects, deferredFilterQuery, onlyCritical, effectiveSelectedObjects]
   );
 
   const plainOutput = useMemo(
@@ -839,15 +864,21 @@ export function ResultWorkspace({
     );
   }
 
-  const handleChipClick = (objName: string) => {
-    const normalized = filterQuery.trim().toUpperCase();
-    if (onlyCritical) onToggleOnlyCritical();
-    onFilterQueryChange(normalized === objName ? '' : objName);
+  const handleChipClick = (objName: string, hasCriticalContent: boolean) => {
+    const isAlreadySelected = effectiveSelectedSet.has(objName);
+    if (!isAlreadySelected && onlyCritical && !hasCriticalContent) {
+      onToggleOnlyCritical();
+    }
+    const next = isAlreadySelected
+      ? effectiveSelectedObjects.filter((name) => name !== objName)
+      : [...effectiveSelectedObjects, objName];
+    onSelectedObjectsChange(next);
   };
 
   const handleCriticalTokenClick = (token: string) => {
     const normalized = filterQuery.trim().toUpperCase();
     if (onlyCritical) onToggleOnlyCritical();
+    if (effectiveSelectedObjects.length > 0) onSelectedObjectsChange([]);
     onFilterQueryChange(normalized === token ? '' : token);
   };
 
@@ -1091,6 +1122,11 @@ export function ResultWorkspace({
               <span className="font-bold text-sap-600 dark:text-sky-400">{filteredObjects.length}</span> de{' '}
               <span className="font-bold text-slate-700 dark:text-slate-200">{userScopedObjects.length}</span>{' '}
               objeto(s)
+              {effectiveSelectedObjects.length > 0 && (
+                <span className="ml-1.5 text-sap-600 dark:text-sky-400 font-semibold">
+                  · {effectiveSelectedObjects.length} selecionado(s)
+                </span>
+              )}
             </div>
           </div>
 
@@ -1133,16 +1169,46 @@ export function ResultWorkspace({
             </div>
           )}
 
-          {/* Botões de filtro rápido por Objeto */}
+          {/* Botões de filtro rápido por Objeto (seleção múltipla individual) */}
           <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
+            <button
+              type="button"
+              onClick={() => onSelectedObjectsChange([])}
+              aria-pressed={effectiveSelectedObjects.length === 0}
+              title="Exibir todos os objetos"
+              className={`min-h-[32px] px-2.5 py-1 rounded-md text-xs font-mono font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sap-500 ${
+                effectiveSelectedObjects.length === 0
+                  ? 'bg-slate-800 dark:bg-slate-100 text-white dark:text-slate-900 border border-slate-800 dark:border-slate-100'
+                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              Todos ({userScopedObjects.length})
+            </button>
+            {effectiveSelectedObjects.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectedObjectsChange([])}
+                title="Limpar seleção de objetos"
+                className="min-h-[32px] px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800/70 transition-colors inline-flex items-center gap-1 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+              >
+                <X className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>Limpar ({effectiveSelectedObjects.length})</span>
+              </button>
+            )}
             {userScopedObjects.map((obj) => {
-              const isSelected = filterQuery.trim().toUpperCase() === obj.name;
+              const isSelected = effectiveSelectedSet.has(obj.name);
               if (obj.hasCriticalContent) {
                 return (
                   <button
                     key={obj.name}
                     type="button"
-                    onClick={() => handleChipClick(obj.name)}
+                    aria-pressed={isSelected}
+                    title={
+                      isSelected
+                        ? `Remover ${obj.name} da seleção`
+                        : `Selecionar ${obj.name} (múltipla seleção)`
+                    }
+                    onClick={() => handleChipClick(obj.name, true)}
                     className={`min-h-[32px] px-2.5 py-1 rounded-md text-xs font-mono font-bold transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
                       isSelected
                         ? 'bg-red-600 text-white border border-red-600'
@@ -1151,6 +1217,7 @@ export function ResultWorkspace({
                   >
                     <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
                     <span>{obj.name}</span>
+                    {isSelected && <Check className="w-3 h-3 shrink-0" aria-hidden="true" />}
                   </button>
                 );
               }
@@ -1159,14 +1226,21 @@ export function ResultWorkspace({
                 <button
                   key={obj.name}
                   type="button"
-                  onClick={() => handleChipClick(obj.name)}
-                  className={`min-h-[32px] px-2.5 py-1 rounded-md text-xs font-mono font-medium transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sap-500 ${
+                  aria-pressed={isSelected}
+                  title={
                     isSelected
-                      ? 'bg-sap-500 text-white border border-sap-500'
+                      ? `Remover ${obj.name} da seleção`
+                      : `Selecionar ${obj.name} (múltipla seleção)`
+                  }
+                  onClick={() => handleChipClick(obj.name, false)}
+                  className={`min-h-[32px] px-2.5 py-1 rounded-md text-xs font-mono font-medium transition-colors duration-150 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sap-500 ${
+                    isSelected
+                      ? 'bg-sap-500 text-white border border-sap-500 font-semibold'
                       : 'bg-slate-100 dark:bg-slate-800 hover:bg-sap-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 hover:text-sap-700 dark:hover:text-sky-300 border border-slate-200 dark:border-slate-700'
                   }`}
                 >
-                  {obj.name}
+                  <span>{obj.name}</span>
+                  {isSelected && <Check className="w-3 h-3 shrink-0" aria-hidden="true" />}
                 </button>
               );
             })}
@@ -1237,6 +1311,7 @@ export function ResultWorkspace({
                   onClick={() => {
                     onFilterQueryChange('');
                     onSelectedUserChange('ALL');
+                    onSelectedObjectsChange([]);
                     if (onlyCritical) onToggleOnlyCritical();
                   }}
                   className="text-sky-400 hover:text-sky-300 underline text-xs"

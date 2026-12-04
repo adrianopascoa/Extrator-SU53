@@ -38,9 +38,9 @@
 
 @layer components {
   /* Botões e menus esmaecidos em repouso com destaque visível ao passar o mouse */
-  button:not(:disabled):not(tbody td button),
-  header nav a,
-  select:not(:disabled) {
+  .su53-scope button:not(:disabled):not(tbody td button),
+  .su53-scope header nav a,
+  .su53-scope select:not(:disabled) {
     opacity: 0.78;
     transition:
       opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -52,12 +52,12 @@
     cursor: pointer;
   }
 
-  button:not(:disabled):not(tbody td button):hover,
-  button:not(:disabled):not(tbody td button):focus-visible,
-  header nav a:hover,
-  header nav a:focus-visible,
-  select:not(:disabled):hover,
-  select:not(:disabled):focus-visible {
+  .su53-scope button:not(:disabled):not(tbody td button):hover,
+  .su53-scope button:not(:disabled):not(tbody td button):focus-visible,
+  .su53-scope header nav a:hover,
+  .su53-scope header nav a:focus-visible,
+  .su53-scope select:not(:disabled):hover,
+  .su53-scope select:not(:disabled):focus-visible {
     opacity: 1;
     transform: translateY(-1px);
     box-shadow:
@@ -65,14 +65,14 @@
       0 2px 6px -2px rgba(15, 23, 42, 0.12);
   }
 
-  button:not(:disabled):not(tbody td button):active,
-  header nav a:active {
+  .su53-scope button:not(:disabled):not(tbody td button):active,
+  .su53-scope header nav a:active {
     opacity: 1;
     transform: translateY(0);
   }
 
   /* Botão de exclusão de linha na tabela acompanha o mesmo comportamento */
-  tbody td button[aria-label^="Remover linha"] {
+  .su53-scope tbody td button[aria-label^="Remover linha"] {
     opacity: 0.6;
     transition:
       opacity 180ms ease,
@@ -81,8 +81,8 @@
       color 160ms ease;
   }
 
-  tbody td button[aria-label^="Remover linha"]:hover,
-  tbody td button[aria-label^="Remover linha"]:focus-visible {
+  .su53-scope tbody td button[aria-label^="Remover linha"]:hover,
+  .su53-scope tbody td button[aria-label^="Remover linha"]:focus-visible {
     opacity: 1;
     transform: translateY(-1px);
   }
