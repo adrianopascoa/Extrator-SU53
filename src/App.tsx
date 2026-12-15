@@ -1305,11 +1305,6 @@ export default function App() {
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 text-balance">
               Consolidador de Logs de Autorização SU53
             </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>HTML GUI, PDF &amp; Prints de Tela</span>
-              <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>
-              <span>Auditoria de Objetos Críticos</span>
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 self-start sm:self-end shrink-0">
