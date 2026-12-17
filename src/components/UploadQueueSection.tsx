@@ -114,7 +114,6 @@ export function UploadQueueSection({
                 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100 flex flex-wrap items-baseline gap-x-2"
               >
                 <span>Seleção de Arquivos da SU53</span>
-                <span className="text-xs font-normal text-slate-400 dark:text-slate-500">(HTML, Imagem ou PDF)</span>
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
                 Importe os dados brutos de falhas de autorização para unificação e tratamento de perfis SAP.
