@@ -41,7 +41,7 @@ export function GrcMonitoringView() {
   const [isDragging, setIsDragging] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
 
-  const [selectedTestId, setSelectedTestId] = useState<string>('teste-01');
+  const [selectedTestId, setSelectedTestId] = useState<string | null>(null);
   const [testSearch, setTestSearch] = useState('');
   const [onlyConfigured, setOnlyConfigured] = useState(false);
 
@@ -57,7 +57,7 @@ export function GrcMonitoringView() {
   );
 
   const selectedTest = useMemo(
-    () => GRC_TESTS.find((t) => t.id === selectedTestId) ?? GRC_TESTS[0],
+    () => (selectedTestId ? GRC_TESTS.find((t) => t.id === selectedTestId) ?? null : null),
     [selectedTestId]
   );
 
@@ -131,7 +131,9 @@ export function GrcMonitoringView() {
       try {
         const parsed = await parseExcelFile(file);
         setWorkbookData(parsed);
-        executeSelectedTest(selectedTestId, parsed);
+        if (selectedTestId) {
+          executeSelectedTest(selectedTestId, parsed);
+        }
       } catch (err) {
         setFileError(
           err instanceof Error ? err.message : 'Não foi possível ler o arquivo Excel.'
@@ -489,11 +491,13 @@ export function GrcMonitoringView() {
             </span>
             <div>
               <h2 className="text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100">
-                {selectedTest.fullTitle}
+                {selectedTest ? selectedTest.fullTitle : 'Resultado do Teste'}
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
                 {runResult
                   ? runResult.summary
+                  : !selectedTest
+                  ? 'Clique em qualquer teste na Seção 01 para executar e visualizar o diagnóstico.'
                   : workbookData
                   ? 'Clique no botão Executar ou em um card acima para visualizar o diagnóstico.'
                   : 'Selecione uma planilha Excel na Seção 01 para executar este teste.'}
@@ -504,8 +508,8 @@ export function GrcMonitoringView() {
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => executeSelectedTest(selectedTest.id, workbookData)}
-              disabled={!workbookData && selectedTest.configured}
+              onClick={() => selectedTest && executeSelectedTest(selectedTest.id, workbookData)}
+              disabled={!selectedTest || (!workbookData && selectedTest.configured)}
               className="min-h-[38px] px-3.5 py-1.5 bg-sap-500 hover:bg-sap-600 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shadow-xs transition-colors inline-flex items-center gap-1.5"
             >
               <Play className="w-3.5 h-3.5" aria-hidden="true" />
