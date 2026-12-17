@@ -852,13 +852,6 @@ export function ResultWorkspace({
               </span>
             </div>
           </div>
-
-          <p className="text-xs text-slate-500 dark:text-slate-400 inline-flex items-center justify-center gap-1.5">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
-            <span>
-              Privacidade garantida: o processamento HTML, PDF e OCR é feito localmente no navegador sem envio a servidores externos.
-            </span>
-          </p>
         </div>
       </section>
     );

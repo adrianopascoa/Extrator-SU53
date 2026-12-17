@@ -185,6 +185,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
   const extractionResult = resultState.current;
   const hasManualEdits = resultState.past.length > 0;
   const [selectedUser, setSelectedUser] = useState<string>('ALL');
+  const [selectedObjects, setSelectedObjects] = useState<string[]>([]);
   const [filterQuery, setFilterQuery] = useState('');
   const [onlyCritical, setOnlyCritical] = useState(false);
   const [viewMode, setViewMode] = useState<OutputViewMode>('console');
@@ -464,6 +465,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
     setLoadedFiles([]);
     setResultState({ current: null, past: [] });
     setSelectedUser('ALL');
+    setSelectedObjects([]);
     setFilterQuery('');
     setOnlyCritical(false);
     setActiveNav('importacao');
@@ -503,6 +505,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
         });
         setResultState({ current: result, past: [] });
         setSelectedUser('ALL');
+        setSelectedObjects([]);
         setFilterQuery('');
         setOnlyCritical(false);
         setActiveNav('log-consolidado');
@@ -657,6 +660,11 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
         };
       });
 
+      setSelectedObjects((prev) =>
+        prev.includes(oldName)
+          ? Array.from(new Set(prev.map((name) => (name === oldName ? cleanedNew : name))))
+          : prev
+      );
       showToast(`Objeto atualizado para ${cleanedNew}.`);
     },
     [criticalItems, showToast]
@@ -892,6 +900,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
         };
       });
 
+      setSelectedObjects((prev) => prev.filter((name) => name !== objectName));
       showToast(`Objeto ${objectName} removido da revisão.`);
     },
     [criticalItems, showToast]
@@ -923,7 +932,10 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
         );
 
         const isFullUnfiltered =
-          scopedUser === 'ALL' && !filterQuery.trim() && !onlyCritical;
+          scopedUser === 'ALL' &&
+          !filterQuery.trim() &&
+          !onlyCritical &&
+          selectedObjects.length === 0;
 
         let nextObjects: ExtractedObject[];
         if (isFullUnfiltered) {
@@ -937,7 +949,8 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
           const visibleBeforeEdit = filterExtractedObjects(
             userScoped,
             filterQuery,
-            onlyCritical
+            onlyCritical,
+            selectedObjects
           );
           const visibleNames = new Set(visibleBeforeEdit.map((o) => o.name));
           const parsedByName = new Map(parsedObjects.map((o) => [o.name, o]));
@@ -1021,7 +1034,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
 
       showToast('Texto do console atualizado.');
     },
-    [criticalItems, filterQuery, onlyCritical, showToast]
+    [criticalItems, filterQuery, onlyCritical, selectedObjects, showToast]
   );
 
   const handleCopy = useCallback(
@@ -1134,6 +1147,7 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
         past: [],
       });
       setSelectedUser('ALL');
+      setSelectedObjects([]);
       setFilterQuery('');
       setOnlyCritical(false);
       setIsHistoryOpen(false);
@@ -1351,12 +1365,14 @@ export function Su53ExtractorView({ embedded = false }: Su53ExtractorViewProps) 
             result={extractionResult}
             criticalItems={criticalItems}
             selectedUser={selectedUser}
+            selectedObjects={selectedObjects}
             filterQuery={filterQuery}
             onlyCritical={onlyCritical}
             viewMode={viewMode}
             hasManualEdits={hasManualEdits}
             undoCount={resultState.past.length}
             onSelectedUserChange={setSelectedUser}
+            onSelectedObjectsChange={setSelectedObjects}
             onFilterQueryChange={setFilterQuery}
             onToggleOnlyCritical={() => setOnlyCritical((prev) => !prev)}
             onViewModeChange={setViewMode}
