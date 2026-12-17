@@ -427,7 +427,7 @@ export function GrcMonitoringView() {
                       <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
                         Não configurado
                       </span>
-                    ) : workbookData ? (
+                    ) : isSelected && workbookData ? (
                       hasAllSheets ? (
                         <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
                           Pronto
@@ -455,7 +455,7 @@ export function GrcMonitoringView() {
                         <span
                           key={sheet}
                           className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
-                            workbookData
+                            isSelected && workbookData
                               ? present
                                 ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
                                 : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
